@@ -10,7 +10,7 @@ import { resolveDepthUrl } from './depth-scale.js';
 const $ = (id) => document.getElementById(id);
 
 // 版本標示：手機上確認載到的是不是最新版（GitHub Pages／Safari 會快取幾分鐘）
-export const APP_VERSION = '2026-12-09 seeded b8';
+export const APP_VERSION = '2026-12-09 arcore-bench b9';
 const params = new URLSearchParams(location.search);
 
 const ui = {
@@ -89,6 +89,8 @@ async function main() {
           noBitmap: params.has('nobitmap'), // 強制關快速取像
           anchorFix: params.get('anchorfix') === '1', // 錨點校正（實驗中，預設關）：?anchorfix=1 開啟
           step: params.has('step'), // 測試影片逐格處理（結果可重現）
+          fnorm: Number(params.get('fnorm')) || null, // 測試影片的焦距（焦距 ÷ 影像長邊，ARCore 錄製時算好）
+          track: params.get('track') || null, // ARCore 錄製的姿態／重力（當作感測器資料）
           autoPlaceAt: params.has('step') && params.has('measure') ? Number(params.get('place')) || 4 : null,
           scanDeg,
         });

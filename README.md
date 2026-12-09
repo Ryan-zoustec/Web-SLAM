@@ -241,3 +241,15 @@ python server.py
 - `?measure=名稱&place=秒數`：自動完成掃描、在該影片時間放置、記錄到影片播完一輪，結果存到本機深度伺服器（`/measure/名稱` → `test-videos/results/名稱.json`，只收本機請求）。
 - `?step`：測試影片逐格處理（每一格處理完才跳下一格），排除電腦快慢與播放時機的影響。注意：SLAM 核心本身有隨機取樣，同一設定每次結果仍不同，比較設定時要多跑幾次看統計。
 - `?anchorfix=1`：錨點校正（追蹤中持續拿可信參考畫面比對放置區域，平滑把模型拉回正確位置）。尚未驗證比較好，預設關閉。
+
+## ARCore 基準比較
+
+用 Android 手機的 ARCore 當標準答案，量 Web SLAM 的偏移：
+
+1. 手機（Android Chrome）開 `record.html`，填電腦的深度伺服器網址（先在手機瀏覽器開一次接受憑證），按開始錄製、拍完按停止。
+   每一格的相機畫面、ARCore 相機姿態、投影矩陣、畫面中心的平面交點會上傳到 `test-videos/arcore/<名稱>/`（只收區網位址）。
+2. `python tools/arcore_to_test.py test-videos/arcore/<名稱>`：轉成 30 fps 全關鍵格的 `video.mp4`、`track.json`（姿態、重力、焦距），
+   並產生 `check.mp4`（ARCore 平面交點投影回每一格，應該一直黏在桌面上，用來確認畫面與姿態對得上）；印出逐格跑 Web SLAM 的網址。
+3. 開該網址跑完（結果存到 `test-videos/results/<名稱>-ours.json`），再 `python tools/compare_arcore.py test-videos/arcore/<名稱> test-videos/results/<名稱>-ours.json`。
+   比較放置點在畫面上的位置：錨點在畫面內／外、前後移動快／慢分開統計。
+4. `tools/make_synthetic_arcore.py`：產生合成的 ARCore 錄製（已知相機路徑）驗證整條流程。合成資料上 Web SLAM 偏移約 1 px。

@@ -1,0 +1,43 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>ARCore 基準錄製</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #111; color: #eee; font-family: system-ui, sans-serif; }
+  #panel { max-width: 520px; margin: 0 auto; padding: 24px 20px; line-height: 1.6; }
+  h1 { font-size: 20px; margin: 0 0 8px; }
+  button { font-size: 17px; padding: 12px 20px; border-radius: 10px; border: 0; background: #2d9c8a; color: #fff; }
+  button:disabled { background: #555; }
+  input { width: 100%; box-sizing: border-box; font-size: 15px; padding: 8px; border-radius: 6px; border: 1px solid #555; background: #222; color: #eee; }
+  .hint { color: #aaa; font-size: 14px; }
+  .warn { color: #f2b8b5; }
+  #overlay { position: fixed; inset: 0; pointer-events: none; }
+  #hud { position: absolute; left: 0; right: 0; top: env(safe-area-inset-top); text-align: center; padding: 10px; }
+  #hud span { background: rgba(0,0,0,.55); padding: 6px 12px; border-radius: 16px; font-size: 14px; }
+  #stop { position: absolute; left: 50%; bottom: calc(env(safe-area-inset-bottom) + 28px); transform: translateX(-50%); pointer-events: auto; background: #c0392b; }
+  #cross { position: absolute; left: 50%; top: 50%; width: 22px; height: 22px; margin: -11px 0 0 -11px; border: 2px solid #4fd1c5; border-radius: 50%; }
+</style>
+</head>
+<body>
+<div id="panel">
+  <h1>ARCore 基準錄製</h1>
+  <p class="hint">Android Chrome 用 ARCore 追蹤，同時把每一格相機畫面、相機姿態、內參與畫面中心的平面交點傳到電腦，
+    之後拿同一段畫面給 Web SLAM 逐格跑，以 ARCore 為標準答案比較偏移。</p>
+  <p>伺服器（深度 API）：<input id="server" placeholder="https://192.168.0.141:8765"></p>
+  <p class="hint">第一次使用請先在這支手機的 Chrome 開一次伺服器網址並接受憑證。</p>
+  <p>名稱：<input id="name" placeholder="例如 desk-01"></p>
+  <p><button id="start" disabled>檢查中…</button></p>
+  <p id="msg" class="hint"></p>
+  <p class="hint">拍攝建議：開始後先對著桌面慢慢左右移動幾秒讓 ARCore 找到平面（畫面中心的圈變成青色實心），
+    之後照平常使用的方式拍：靠近、拉遠、轉去別處再轉回來。按「停止」後等上傳完成。</p>
+</div>
+<div id="overlay" hidden>
+  <div id="hud"><span id="stat">準備中…</span></div>
+  <div id="cross"></div>
+  <button id="stop">停止</button>
+</div>
+<script type="module" src="js/arcore-recorder.js"></script>
+</body>
+</html>

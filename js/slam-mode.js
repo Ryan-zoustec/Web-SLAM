@@ -70,7 +70,8 @@ async function openVideo(opts) {
     video.onloadedmetadata = resolve;
     video.onerror = () => reject(new Error('無法讀取影像來源'));
   });
-  await video.play();
+  // 逐格模式不需要播放（只靠跳格）；背景分頁的瀏覽器也可能拒絕播放
+  if (!opts.step) await video.play();
   return video;
 }
 
@@ -123,7 +124,8 @@ export async function startSlam(ui, opts = {}) {
   // ---- 決定起始視角（三層來源）----
   //   網址 ?fov= 手動指定 > 這支手機記錄的值（ARCore 實測／原地轉動校正／掃描自我校正）> 機型預設 > 45°
   //   沒有任何記錄、又有陀螺儀時，先做一次「原地轉動校正」（可略過）
-  let focalInfo = opts.fov ? null : loadFocal();
+  // 測試影片：ARCore 錄製的實測焦距（?fnorm=，焦距 ÷ 影像長邊）
+  let focalInfo = opts.fnorm ? { fNorm: opts.fnorm, source: 'xr', sessions: 1 } : opts.fov ? null : loadFocal();
   if (!opts.fov && !opts.videoUrl && (!focalInfo || opts.recalibrate)) {
     await waitFor(() => sensors.qReady, 1500);
     if (sensors.qReady) {
@@ -206,6 +208,8 @@ export async function startSlam(ui, opts = {}) {
   let running = true;
   let slamMs = 0;
   let pendingMeta = null;
+  // ARCore 錄製的感測器資料（?track=…json，tools/arcore_to_test.py 產生）
+  const sensorTrack = opts.track ? await (await fetch(opts.track)).json() : null;
   // 逐格模式（測試影片）與時鐘：逐格時所有「隔多久做一次」的判斷都用影片時間，結果才可重現
   const stepMode = !!(opts.step && opts.videoUrl);
   const clock = () => (stepMode ? video.currentTime * 1000 : performance.now());
@@ -723,6 +727,16 @@ export async function startSlam(ui, opts = {}) {
     busy = true;
     // 畫格時間：測試影片用影片時間；相機用送出這張畫面的時間（都比核心自己在處理當下讀時鐘準）
     const frameTime = opts.videoUrl ? video.currentTime * 1000 : t0;
+    // ARCore 錄製的測試影片：把這一格的 ARCore 姿態（陀螺儀）與重力方向當作感測器資料（模擬手機上的情況）
+    if (sensorTrack) {
+      const row = sensorTrack.frames[Math.round(video.currentTime * sensorTrack.fps - 0.5)];
+      if (row) {
+        sensors.q.set(row.q[0], row.q[1], row.q[2], row.q[3]);
+        sensors.qReady = true;
+        sensors.upDevice.set(row.up[0], row.up[1], row.up[2]);
+        sensors.upReady = true;
+      }
+    }
     const msg = { type: 'frame', findPlane, iterations: 120, wantPoints: phase === 'scan', sensors: sensorPacket(), wantKeypoints: !!depthInitShot, frameTime };
 
     if (useBitmap) {

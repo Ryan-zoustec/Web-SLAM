@@ -155,6 +155,58 @@ async def save_measure(name: str, request: Request):
     return {"saved": f"test-videos/results/{safe}.json"}
 
 
+# ARCore 基準錄製（record.html）：手機逐格上傳相機畫面＋姿態紀錄，存到 ../test-videos/arcore/<名稱>/
+# 只收區網／本機位址送來的（不是公開服務）
+RECORD_DIR = ROOT.parent / "test-videos" / "arcore"
+
+
+def _lan_only(request: Request):
+    host = request.client.host if request.client else ""
+    ok = host in ("127.0.0.1", "::1") or host.startswith(("192.168.", "10.")) or (
+        host.startswith("172.") and 16 <= int(host.split(".")[1]) <= 31
+    )
+    if not ok:
+        raise HTTPException(status_code=403, detail="LAN only")
+
+
+def _record_path(name: str) -> Path:
+    safe = "".join(c for c in name if c.isalnum() or c in "-_.")[:80] or "rec"
+    d = RECORD_DIR / safe
+    (d / "frames").mkdir(parents=True, exist_ok=True)
+    return d
+
+
+@app.post("/record/{name}/frame/{idx}")
+async def record_frame(name: str, idx: int, request: Request):
+    _lan_only(request)
+    if idx < 0 or idx > 200000:
+        raise HTTPException(status_code=400, detail="bad index")
+    data = await request.body()
+    if not data.startswith(b"\xff\xd8"):
+        raise HTTPException(status_code=400, detail="not jpeg")
+    (_record_path(name) / "frames" / f"{idx:06d}.jpg").write_bytes(data)
+    return {"ok": True}
+
+
+@app.post("/record/{name}/log")
+async def record_log(name: str, request: Request):
+    _lan_only(request)
+    rows = json.loads(await request.body())
+    if not isinstance(rows, list):
+        raise HTTPException(status_code=400, detail="expected list")
+    with telemetry_lock, (_record_path(name) / "log.jsonl").open("a", encoding="utf-8") as f:
+        for r in rows:
+            f.write(json.dumps(r) + "\n")
+    return {"ok": True, "rows": len(rows)}
+
+
+@app.post("/record/{name}/done")
+async def record_done(name: str, request: Request):
+    _lan_only(request)
+    (_record_path(name) / "done.json").write_bytes(await request.body())
+    return {"ok": True}
+
+
 @app.post("/telemetry")
 async def telemetry(request: Request):
     if API_KEY and request.headers.get("x-api-key") != API_KEY:
