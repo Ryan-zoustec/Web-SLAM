@@ -139,6 +139,22 @@ async def depth(request: Request, points: str = "", grid: int = 0):
 # ---------------------------------------------------------------------------
 
 
+# 量測結果（測試影片的逐幀資料）：只收本機（127.0.0.1）送來的，存到 ../test-videos/results/<name>.json
+MEASURE_DIR = ROOT.parent / "test-videos" / "results"
+
+
+@app.post("/measure/{name}")
+async def save_measure(name: str, request: Request):
+    if request.client is None or request.client.host not in ("127.0.0.1", "::1"):
+        raise HTTPException(status_code=403, detail="local only")
+    safe = "".join(c for c in name if c.isalnum() or c in "-_.")[:80] or "run"
+    data = await request.body()
+    json.loads(data)  # 確認是 JSON
+    MEASURE_DIR.mkdir(parents=True, exist_ok=True)
+    (MEASURE_DIR / f"{safe}.json").write_bytes(data)
+    return {"saved": f"test-videos/results/{safe}.json"}
+
+
 @app.post("/telemetry")
 async def telemetry(request: Request):
     if API_KEY and request.headers.get("x-api-key") != API_KEY:

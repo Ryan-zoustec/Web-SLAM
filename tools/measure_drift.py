@@ -43,6 +43,17 @@ def main():
     video, rows_path = sys.argv[1], sys.argv[2]
     out = sys.argv[3] if len(sys.argv) > 3 else rows_path.rsplit('.', 1)[0] + '_drift.html'
     rows = json.load(open(rows_path, encoding='utf-8'))
+    # 也接受精簡格式：[[vt, ok, dist, pts], ...]，或瀏覽器工具輸出的 [{type, text}] 包裝
+    if isinstance(rows, dict) and 'rows' in rows:
+        rows = rows['rows']
+    if rows and isinstance(rows[0], dict) and 'text' in rows[0]:
+        rows = json.loads(rows[0]['text'])
+        if isinstance(rows, str):
+            rows = json.loads(rows)
+    if isinstance(rows, dict) and 'rows' in rows:
+        rows = rows['rows']
+    if rows and isinstance(rows[0], list):
+        rows = [{'vt': r[0], 'ok': bool(r[1]), 'dist': r[2], 'pts': r[3]} for r in rows]
     frames, times, fps, vw = load_frames(video)
 
     ref_row = next(r for r in rows if r['ok'] and r['pts'])
@@ -107,6 +118,13 @@ def main():
         summary['err_px_when_moving_in_out'] = round(float(np.median(dd[dd[:, 0] > k * 2, 1])) if (dd[:, 0] > k * 2).any() else float('nan'), 1)
         summary['err_px_otherwise'] = round(float(np.median(dd[dd[:, 0] <= k * 2, 1])), 1)
     print(json.dumps(summary, ensure_ascii=False, indent=1))
+    by = {}
+    for x in valid:
+        by.setdefault(int(x['vt']), []).append(x)
+    for sec in sorted(by):
+        xs = by[sec]
+        print(f"{sec:3d}s  n={len(xs):2d}  偏移 {np.median([x['err'] for x in xs]):6.1f}px  "
+              f"中心 dx={np.median([x['dx'] for x in xs]):6.1f} dy={np.median([x['dy'] for x in xs]):6.1f}")
     write_html(out, res, summary, vw)
     print('報告：', out)
 

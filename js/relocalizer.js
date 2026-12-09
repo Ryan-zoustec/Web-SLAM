@@ -95,8 +95,17 @@ export class Relocalizer {
     return this.refs.length > 0 && !this.busy && now - this.lastTry > 250;
   }
 
-  // 比對：回傳 { found, points: [ndc...], localScale, ref, inliers }
-  match(frame) {
+  // 錨點校正用：只取「可信」的參考畫面（放置當下，或剛校正對齊時拍的），視線方向和現在最接近的優先
+  trustedIds(dir, epoch, n = 4) {
+    return this.refs
+      .filter((r) => r.trusted)
+      .sort((a, b) => (a.epoch === epoch && b.epoch === epoch ? a.dir.angleTo(dir) - b.dir.angleTo(dir) : 0))
+      .slice(0, n)
+      .map((r) => r.id);
+  }
+
+  // 比對：回傳 { found, points: [ndc...], localScale, ref, inliers }。ids 不給就輪流比對全部
+  match(frame, ids = null) {
     this.busy = true;
     this.lastTry = performance.now();
     const reqId = ++this.reqId;
@@ -116,7 +125,7 @@ export class Relocalizer {
           ms: m.ms,
         });
       });
-      this.worker.postMessage({ type: 'match', reqId, ids: this.pickBatch(), buffer: frame.buffer, width: frame.width, height: frame.height }, [
+      this.worker.postMessage({ type: 'match', reqId, ids: ids || this.pickBatch(), buffer: frame.buffer, width: frame.width, height: frame.height }, [
         frame.buffer,
       ]);
     });

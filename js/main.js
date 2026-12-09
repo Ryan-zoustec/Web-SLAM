@@ -10,7 +10,7 @@ import { resolveDepthUrl } from './depth-scale.js';
 const $ = (id) => document.getElementById(id);
 
 // 版本標示：手機上確認載到的是不是最新版（GitHub Pages／Safari 會快取幾分鐘）
-export const APP_VERSION = '2026-12-09 scale-steady b5';
+export const APP_VERSION = '2026-12-09 anchor-fix b6';
 const params = new URLSearchParams(location.search);
 
 const ui = {
@@ -87,8 +87,12 @@ async function main() {
           world: params.get('world') || 'sandbox', // 放置內容：sandbox（沙盒世界）或 robot
           depthUrl: resolveDepthUrl(params), // AI 深度 API（?depth=https://… 設定一次會記住）
           noBitmap: params.has('nobitmap'), // 強制關快速取像
+          anchorFix: params.get('anchorfix') === '1', // 錨點校正（實驗中，預設關）：?anchorfix=1 開啟
+          step: params.has('step'), // 測試影片逐格處理（結果可重現）
+          autoPlaceAt: params.has('step') && params.has('measure') ? Number(params.get('place')) || 4 : null,
           scanDeg,
         });
+        if (params.has('measure') && params.get('video')) runMeasure(params.get('measure') || 'run', Number(params.get('place')) || 4, resolveDepthUrl(params));
         $('sync-btn').textContent = params.has('sync') ? '同步畫面' : '即時畫面';
       }
     } catch (err) {
@@ -115,3 +119,48 @@ async function main() {
 }
 
 main();
+
+
+// 自動量測（測試影片）：完成掃描 → 在指定影片時間點螢幕放置 → 記錄到影片播完一輪 → 存到本機深度伺服器 /measure/<名稱>
+// 例：?video=test-videos/desk.mp4&scan=30&measure=b6-a&place=4&depth=http://localhost:8766
+async function runMeasure(name, placeAt, depthUrl) {
+  const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+  const video = () => document.querySelector('#stage video');
+  for (let i = 0; i < 600 && !window.__slamDebug; i++) await sleep(50);
+  const D = window.__slamDebug;
+  if (D.autoMeasure) {
+    // 逐格模式：掃描完成、放置都由 SLAM 那邊依畫格觸發，這裡只等它開始記錄
+    while (!D.measure.on) await sleep(50);
+  } else {
+    for (let i = 0; i < 600 && (!video() || $('scan-done').disabled); i++) await sleep(50);
+    $('scan-done').click();
+    D.measure.start();
+    while (video().currentTime < placeAt) await sleep(20);
+    const canvas = $('stage').querySelector('canvas:last-of-type');
+    canvas.dispatchEvent(new PointerEvent('pointerup', { bubbles: true, clientX: innerWidth / 2, clientY: innerHeight * 0.65 }));
+  }
+  let prev = video().currentTime;
+  for (;;) {
+    await sleep(50);
+    const t = video().currentTime;
+    if (t < prev - 1) break;
+    prev = t;
+  }
+  D.measure.on = false;
+  const rows = [];
+  for (const r of D.measure.rows) {
+    if (rows.length && r.vt < rows[rows.length - 1].vt - 1) break;
+    rows.push([r.vt, r.ok ? 1 : 0, r.dist, r.pts ? r.pts.map((p) => [Math.round(p[0]), Math.round(p[1])]) : null]);
+  }
+  const out = { rows, anchorLog: D.anchorFix?.log || [], anchorFixes: D.anchorFixes || 0, badge: $('badge').textContent };
+  let saved = 'not saved';
+  if (depthUrl) {
+    try {
+      const r = await fetch(`${depthUrl.replace(/\/+$/, '')}/measure/${encodeURIComponent(name)}`, { method: 'POST', body: JSON.stringify(out) });
+      saved = (await r.json()).saved;
+    } catch (e) {
+      saved = String(e);
+    }
+  }
+  window.__measureDone = { name, saved, frames: rows.length, tracked: rows.filter((r) => r[1]).length };
+}

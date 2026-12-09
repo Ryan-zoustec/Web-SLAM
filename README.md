@@ -235,3 +235,9 @@ python server.py
 2. 主控台：完成掃描後執行 `__slamDebug.measure.start()`，再點螢幕放置；之後每一幀都會記錄控制點投影到原始影片的像素座標。
 3. 把 `__slamDebug.measure.rows` 存成 JSON，執行 `python tools/measure_drift.py test-videos/xxx.mp4 rows.json`。
    工具以放置那一幀為參考，用 SIFT＋RANSAC 平面單應性算出每一幀放置點的真實位置，輸出誤差統計與 HTML 圖表。
+
+### 自動量測、逐格模式、錨點校正（實驗中）
+
+- `?measure=名稱&place=秒數`：自動完成掃描、在該影片時間放置、記錄到影片播完一輪，結果存到本機深度伺服器（`/measure/名稱` → `test-videos/results/名稱.json`，只收本機請求）。
+- `?step`：測試影片逐格處理（每一格處理完才跳下一格），排除電腦快慢與播放時機的影響。注意：SLAM 核心本身有隨機取樣，同一設定每次結果仍不同，比較設定時要多跑幾次看統計。
+- `?anchorfix=1`：錨點校正（追蹤中持續拿可信參考畫面比對放置區域，平滑把模型拉回正確位置）。尚未驗證比較好，預設關閉。
