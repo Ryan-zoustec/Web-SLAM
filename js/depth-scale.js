@@ -19,7 +19,7 @@ export function resolveDepthUrl(params) {
 }
 
 export class DepthScale {
-  constructor(baseUrl, { intervalMs = 1500, longSide = 518 } = {}) {
+  constructor(baseUrl, { intervalMs = 800, longSide = 518 } = {}) {
     this.url = baseUrl ? baseUrl.replace(/\/+$/, '') : null;
     this.intervalMs = intervalMs;
     this.longSide = longSide;

@@ -99,6 +99,23 @@
 
 `?simd` 使用 OpenCV 等函式庫也以 WebAssembly SIMD 編譯的核心（`vendor/alvaar-sensors-simd/`，由 `build-alvaar-simd.yml` 編譯，含 OpenCV 4.5.5 SIMD 相容修正）。桌機 CPU 光流路徑每幀中位數 16.8 ms vs 一般版 18.6 ms（約快 10%）。不支援 SIMD 的瀏覽器會自動退回一般版。
 
+## 運行統計（定位情況分析）
+
+接上本機深度 API（`?depth=`）時，網頁每 5 秒把運行狀況回傳到伺服器（`POST /telemetry`），只送數值與事件、不送影像：
+
+- 快照：fps、每幀計算 ms、GPU 光流 ms、延遲、追蹤成功幀數、深度尺度與來回時間、參考畫面數、平面樣本、地圖重建次數、尺度校正次數
+- 事件：追蹤遺失開始／結束（持續多久）、地圖重建、核心接回（花多久）、畫面比對接回、備用接回、深度初始化點數、尺度校正倍率、放置
+- 裝置：瀏覽器識別、螢幕、CPU 核心數、記憶體；設定：核心版本、SIMD、GPU、處理解析度、視角來源
+
+存在 `depth-server/telemetry/日期.jsonl`（只在這台電腦）。分析頁：`https://<電腦IP>:8765/stats`（每次測試一列，點進去看事件時間軸），原始彙整：`/stats.json`。
+
+## 辨識頻率
+
+- 相機要求每秒 60 格（手機支援時），兩幀間移動量變小
+- 放置後平面檢查從每 15 幀改為每 8 幀
+- 深度 API 尺度量測從每 1.5 秒改為每 0.8 秒
+- 處理解析度預設長邊 640；`?size=800` 可提高（約 1.5 倍計算量），等運行統計累積各裝置數據後再決定預設
+
 ## AI 深度 API（真實尺度）
 
 `depth-server/` 是跑在本機 GPU 上的深度預測服務（Depth Anything V2 Metric 室內 Small，Apache-2.0）。網頁每約 1.5 秒送一張關鍵幀與平面上幾個點的位置，伺服器回傳那些點的公尺深度；網頁比較 SLAM 距離與公尺深度，得出「1 單位 = 幾公尺」，模型就以實際 30 公分高擺放。非同步、低頻率，伺服器慢或斷線都不影響追蹤。
@@ -143,6 +160,7 @@ js/pose-filter.js     顯示用姿態：陀螺儀預測旋轉、位置去抖動�
 js/fov-presets.js     相機視角來源：機型預設表、儲存與可信度
 js/fov-calibration.js 原地轉動校正視角
 js/gpu-klt.js         WebGPU 影像金字塔與 KLT 光流
+js/telemetry.js       運行統計回傳（接上本機深度 API 時）
 js/depth-scale.js     呼叫 AI 深度 API，估計真實尺度
 js/relocalizer.js     重新定位：拍參考畫面、送去比對
 js/reloc-worker.js    重新定位 Worker：ORB 比對、RANSAC 單應性

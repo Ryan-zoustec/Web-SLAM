@@ -11,6 +11,7 @@ import { loadFocal, saveFocal, presetFocal, describeFocal } from './fov-presets.
 import { runRotationCalibration } from './fov-calibration.js';
 import { DepthScale } from './depth-scale.js';
 import { Relocalizer } from './relocalizer.js';
+import { Telemetry } from './telemetry.js';
 
 const STATUS_TRACKING = 1;
 const STATUS_RESET = 2;
@@ -59,7 +60,8 @@ async function openVideo(opts) {
   } else {
     video.srcObject = await navigator.mediaDevices.getUserMedia({
       audio: false,
-      video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } },
+      // 每秒畫格數盡量拉到 60（手機支援時）：兩幀之間移動量變小，快速移動時較不易追丟
+      video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 60 } },
     });
   }
 
@@ -216,6 +218,9 @@ export async function startSlam(ui, opts = {}) {
   // 伺服器 AI 深度 → 真實尺度（有設定 ?depth= 才啟用）
   const depth = new DepthScale(opts.depthUrl);
   const MODEL_HEIGHT_M = 0.3; // 有真實尺度時，模型高 30 公分
+  // 運行統計：有接本機深度 API 時，回傳定位狀況到伺服器（/stats 分析）
+  const tel = new Telemetry(opts.depthUrl);
+  let lostSince = 0;
   // 重新定位：放置時拍下參考畫面（放置點＋模型正前方一點），地圖重建後用平面單應性找回位置、朝向、大小
   const reloc = new Relocalizer();
   let mapEpoch = 0; // 每次 AlvaAR 重建地圖 +1（不同地圖的座標不能比較）
@@ -374,6 +379,14 @@ export async function startSlam(ui, opts = {}) {
     if (r.type !== 'result') return;
     busy = false;
     const meta = pendingMeta;
+    tel.frame(r.status === STATUS_TRACKING);
+    if (r.status !== STATUS_TRACKING && tracking && !lostSince) {
+      lostSince = performance.now();
+      tel.event('lost_start', { status: r.status, phase });
+    } else if (r.status === STATUS_TRACKING && lostSince) {
+      tel.event('lost_end', { ms: Math.round(performance.now() - lostSince), phase });
+      lostSince = 0;
+    }
     slamMs = slamMs * 0.9 + r.ms * 0.1;
     if (r.gpuMs != null) gpuMs = gpuMs * 0.9 + r.gpuMs * 0.1;
     if (meta) latency = latency * 0.9 + (performance.now() - meta.t0) * 0.1;
@@ -395,11 +408,13 @@ export async function startSlam(ui, opts = {}) {
       scaleFix.pending = false;
       scaleFix.count++;
       scaleFix.lastS = r.rescaled;
+      tel.event('rescale', { s: +r.rescaled.toFixed(4) });
       debug.rescales = scaleFix.count;
     }
 
     if (r.depthInitUsed > 0) {
       depthInit.points = r.depthInitUsed;
+      tel.event('depth_init', { points: r.depthInitUsed });
       debug.depthInit = r.depthInitUsed;
       ui.setStatus(`已用 AI 深度完成初始化（${r.depthInitUsed} 點，公尺單位）`);
     }
@@ -432,6 +447,7 @@ export async function startSlam(ui, opts = {}) {
         relocalizing = false;
         relocCount++;
         debug.coreRelocs = relocCount;
+        tel.event('core_reloc', { ms: Math.round(performance.now() - relocalizeStart) });
         predictor.reset();
         if (phase === 'placed') ui.setStatus(`已在原地圖接回追蹤（${((performance.now() - relocalizeStart) / 1000).toFixed(1)} 秒）`);
       }
@@ -497,6 +513,7 @@ export async function startSlam(ui, opts = {}) {
           raycaster.setFromCamera(at, slamCam);
           const hit = fusion.intersect(raycaster.ray.origin, raycaster.ray.direction) || fusion.center;
           finishRecover(hit, slamCam, meta, {});
+          tel.event('fallback_replace', { refs: reloc.count, ms: Math.round(performance.now() - recoverStart) });
           ui.setStatus(reloc.count ? '畫面比對不到，已依畫面位置接回' : '已接回新地圖');
         }
       }
@@ -548,6 +565,7 @@ export async function startSlam(ui, opts = {}) {
         ui.setStatus('追蹤遺失：地圖保留中，回到剛才看過的地方就會接回');
       } else if (r.status === STATUS_RESET) {
         relocalizing = false;
+        tel.event('reset', { phase });
         resetCount++;
         mapEpoch++;
         debug.resets = resetCount;
@@ -626,7 +644,7 @@ export async function startSlam(ui, opts = {}) {
     if (syncMode) pendingCtx.drawImage(video, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, pendingCanvas.width, pendingCanvas.height);
     frameCount++;
     // 找平面：掃描時每 3 幀一次；掃描完成後每 15 幀一次，只用來微調平面（減輕運算）
-    const every = phase === 'scan' || phase === 'init' || phase === 'recover' ? 3 : 15;
+    const every = phase === 'scan' || phase === 'init' || phase === 'recover' ? 3 : 8;
     const findPlane = tracking && frameCount % every === 0;
     // 深度 API：與這張 SLAM 畫面同一瞬間拍下，結果回來時用這一幀的姿態比對
     let depthShot = false;
@@ -715,6 +733,7 @@ export async function startSlam(ui, opts = {}) {
     if (!opts.keepRefs) {
       reloc.clear();
       captureReference(cam);
+      tel.event('place', { metric: !!depth.scale });
     }
     ui.setStatus(depth.scale ? '已放置（實際高 30 公分）。點其他位置可移動模型' : '已放置。點其他位置可移動模型');
   }
@@ -781,6 +800,7 @@ export async function startSlam(ui, opts = {}) {
     const len = hits[0].distanceTo(hits[1]);
     if (!(len > 1e-6)) return;
     finishRecover(hits[0], cam, meta, { baseScale: len / 0.5, yawDir: hits[1].clone().sub(hits[0]) });
+    tel.event('image_reloc', { inliers: res.inliers, ref: res.ref?.id, refs: reloc.count, ms: Math.round(performance.now() - recoverStart) });
     ui.setStatus(`已依畫面比對放回原位（對應點 ${res.inliers}）`);
   }
 
@@ -881,6 +901,30 @@ export async function startSlam(ui, opts = {}) {
   await startEngine(fovParam);
   ui.setStatus('左右平移手機，建立追蹤');
   badge();
+  tel.setConfig({
+    core,
+    simd: simdCore,
+    gpu: gpuFlow,
+    proc: `${pw}x${ph}`,
+    vfovDeg: +camera.fov.toFixed(1),
+    focal: calibInfo,
+    depthInit: canDepthInit,
+    video: !!opts.videoUrl,
+  });
+  tel.start(() => ({
+    phase,
+    slamMs: +slamMs.toFixed(1),
+    gpuMs: gpuFlow ? +gpuMs.toFixed(1) : null,
+    latency: +latency.toFixed(1),
+    depthScale: depth.scale ? +depth.scale.toFixed(4) : null,
+    depthRtt: depth.lastRoundTrip ? Math.round(depth.lastRoundTrip) : null,
+    refs: reloc.count,
+    planeInliers: fusion.inliers,
+    resets: resetCount,
+    rescales: scaleFix.count,
+    relocalizing,
+    coasting,
+  }));
 
   // 送畫面時機：有「新影格通知」（requestVideoFrameCallback）就在每張新畫面出現時立刻送，延遲最小；
   // 另外保留約 30 fps 的計時器當備援（畫面掉幀或背景分頁時通知可能變慢）
@@ -929,6 +973,7 @@ export async function startSlam(ui, opts = {}) {
     },
     stop() {
       running = false;
+      tel.stop();
       clearInterval(frameTimer);
       window.removeEventListener('pointerup', onTap);
       window.removeEventListener('resize', onResize);
