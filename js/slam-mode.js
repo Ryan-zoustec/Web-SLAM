@@ -4,7 +4,7 @@
 import * as THREE from 'three';
 import { createModel, addSceneLights } from './model.js';
 import { createSandbox } from './sandbox.js';
-import { sensors, relativeRotation } from './sensors.js';
+import { sensors, relativeRotation, gyroDelta } from './sensors.js';
 import { ScanCoverage, PlaneFusion, FocalCalibrator, alvaFovForFocal } from './scan.js';
 import { CoverageTiles } from './coverage-tiles.js';
 import { PosePredictor } from './pose-filter.js';
@@ -230,6 +230,9 @@ export async function startSlam(ui, opts = {}) {
   const depthInit = { busy: false, lastTry: 0, points: 0 };
   let gpuMs = 0;
   let lastSentImuQ = null; // 上一張送出畫面時的陀螺儀姿態（算兩幀之間的轉動量）
+  let lastFrameMeta = null; // requestVideoFrameCallback 給的這一格資訊（拍攝時間）
+  let lastSentCapT = 0; // 上一張送出畫面的拍攝時間（performance.now 時間軸）
+  let gyroFrames = 0; // 用原始陀螺儀算轉動的畫格數（徽章顯示）
   let coasting = false; // 地圖重建期間：模型留在畫面上，靠陀螺儀維持
   let relocalizing = false; // 核心正在對原地圖重新定位（地圖、平面、模型位置都還有效）
   let relocalizeStart = 0;
@@ -347,6 +350,7 @@ export async function startSlam(ui, opts = {}) {
     ui.setBadge(
       `${core === 'sensors' ? (simdCore ? '陀螺儀核心（SIMD）' : '陀螺儀核心') : '原版核心'}${gpuFlow ? `＋GPU 光流（${gpuMs.toFixed(1)} ms）` : ''} · ${mode} · 計算 ${slamMs.toFixed(0)} ms（約 ${fps} fps）· 中斷 ${resetCount} 次 · ${pw}×${ph} · ${vdeg}°（${calibInfo}）` +
         (useBitmap ? ' · 快速取像' : '') +
+        (core === 'sensors' && sensors.qReady ? ` · 陀螺儀：${sensors.gyroReady ? `原始轉速（${gyroFrames} 格）` : '姿態相減'}` : '') +
         (reloc.count ? ` · 接回參考 ${reloc.count} 張（可信 ${reloc.refs.filter((r) => r.trusted).length}）` : '') +
         (anchorFix.count ? ` · 錨點校正 ${anchorFix.count} 次` : '') +
         (scaleFix.count ? ` · 尺度校正 ${scaleFix.count} 次（上次 ×${scaleFix.lastS.toFixed(2)}）` : '') +
@@ -740,7 +744,10 @@ export async function startSlam(ui, opts = {}) {
         sensors.upReady = true;
       }
     }
-    const msg = { type: 'frame', findPlane, iterations: 120, wantPoints: phase === 'scan', sensors: sensorPacket(), wantKeypoints: !!depthInitShot, frameTime };
+    // 這一格的拍攝時間：rVFC 的 captureTime（相機實際拍下）＞ presentationTime ＞ 送出時間
+    const capT = lastFrameMeta?.captureTime || lastFrameMeta?.presentationTime || t0;
+    lastFrameMeta = null;
+    const msg = { type: 'frame', findPlane, iterations: 120, wantPoints: phase === 'scan', sensors: sensorPacket(capT), wantKeypoints: !!depthInitShot, frameTime };
 
     if (useBitmap) {
       // 快速路徑：瀏覽器在背景裁切、縮小成處理用的尺寸，Worker 裡再讀像素（主執行緒不卡）
@@ -766,12 +773,17 @@ export async function startSlam(ui, opts = {}) {
 
   // 給修改版核心的感測器資料：[旗標, 兩幀間轉動四元數 w x y z, 重力上方 x y z]
   // 裝置座標（x 右、y 上、z 朝使用者）→ OpenCV 相機座標（x 右、y 下、z 朝前）：y、z 取負
-  function sensorPacket() {
+  function sensorPacket(capT = performance.now()) {
     if (core !== 'sensors') return null;
     const out = [0, 1, 0, 0, 0, 0, 0, 0];
     const q = sensors.qReady ? sensors.q.clone() : null;
-    if (q && lastSentImuQ) {
-      const d = lastSentImuQ.clone().invert().multiply(q);
+    // 兩幀之間的轉動：優先用原始陀螺儀在「上一格拍攝 → 這一格拍攝」之間積分（時間準、不經過系統的姿態融合）；
+    // 沒有就用兩次姿態快照相減（舊做法）
+    const dg = !sensorTrack && sensors.gyroReady && lastSentCapT ? gyroDelta(lastSentCapT, capT) : null;
+    lastSentCapT = capT;
+    if (dg) gyroFrames++;
+    if (dg || (q && lastSentImuQ)) {
+      const d = dg || lastSentImuQ.clone().invert().multiply(q);
       if (d.w < 0) d.set(-d.x, -d.y, -d.z, -d.w);
       if (2 * Math.acos(Math.min(1, d.w)) < 1.0) {
         out[0] |= 1;
@@ -1281,7 +1293,8 @@ export async function startSlam(ui, opts = {}) {
   debug.stepNext = stepNext;
 
   if (!stepMode && 'requestVideoFrameCallback' in HTMLVideoElement.prototype) {
-    const onVideoFrame = () => {
+    const onVideoFrame = (now, meta) => {
+      lastFrameMeta = meta;
       if (!running) return;
       sendFrame();
       video.requestVideoFrameCallback(onVideoFrame);

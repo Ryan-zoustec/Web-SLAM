@@ -1,3 +1,5 @@
+import { ANDROID_FNORM } from './device-intrinsics.js';
+
 // 相機視角（焦距）的來源與儲存。三層來源，越下面越可信：
 //   1. 機型預設：依手機型號／螢幕尺寸查表（估計值）
 //   2. 原地轉動校正：陀螺儀轉動角度 × 畫面平移量解出焦距（js/fov-calibration.js）
@@ -72,17 +74,20 @@ const isAndroid = () => /Android/i.test(navigator.userAgent);
 
 // iPhone：瀏覽器不告訴你是哪一代，只能用螢幕尺寸（直向 CSS 像素）+ 像素密度分組。
 // 主鏡頭等效焦距：多數 26 mm；14 Pro 之後的 Pro 機型 24 mm；同一組混到兩種時取 25 mm。
+// fNorm：8th Wall 開源版（MIT）實測焦距（js/device-intrinsics.js）同組機型的中位數；沒有實測的組用等效焦距推估。
 const IPHONE_GROUPS = [
-  { w: 375, h: 667, dpr: 2, equiv: 28, name: 'iPhone 8／SE' },
-  { w: 375, h: 812, dpr: 3, equiv: 26, name: 'iPhone X／XS／11 Pro／mini' },
-  { w: 414, h: 896, dpr: 2, equiv: 26, name: 'iPhone XR／11' },
-  { w: 414, h: 896, dpr: 3, equiv: 26, name: 'iPhone XS Max／11 Pro Max' },
-  { w: 390, h: 844, dpr: 3, equiv: 26, name: 'iPhone 12／13／14' },
-  { w: 428, h: 926, dpr: 3, equiv: 26, name: 'iPhone 12–13 Pro Max／14 Plus' },
-  { w: 393, h: 852, dpr: 3, equiv: 25, name: 'iPhone 14 Pro／15／15 Pro／16' },
-  { w: 430, h: 932, dpr: 3, equiv: 25, name: 'iPhone 14 Pro Max／15 Plus／15 Pro Max／16 Plus' },
+  { w: 375, h: 667, dpr: 2, equiv: 28, fNorm: 0.798, name: 'iPhone 8／SE' },
+  { w: 375, h: 812, dpr: 3, equiv: 26, fNorm: 0.759, name: 'iPhone X／XS／11 Pro／mini' },
+  { w: 414, h: 896, dpr: 2, equiv: 26, fNorm: 0.758, name: 'iPhone XR／11' },
+  { w: 414, h: 896, dpr: 3, equiv: 26, fNorm: 0.765, name: 'iPhone XS Max／11 Pro Max' },
+  { w: 390, h: 844, dpr: 3, equiv: 26, fNorm: 0.760, name: 'iPhone 12／13／14' },
+  { w: 428, h: 926, dpr: 3, equiv: 26, fNorm: 0.765, name: 'iPhone 12–13 Pro Max／14 Plus' },
+  { w: 393, h: 852, dpr: 3, equiv: 25, fNorm: 0.71, name: 'iPhone 14 Pro／15／15 Pro／16' },
+  { w: 430, h: 932, dpr: 3, equiv: 25, fNorm: 0.718, name: 'iPhone 14 Pro Max／15 Plus／15 Pro Max／16 Plus' },
   { w: 402, h: 874, dpr: 3, equiv: 24, name: 'iPhone 16 Pro／17 系列' },
   { w: 440, h: 956, dpr: 3, equiv: 24, name: 'iPhone 16 Pro Max／17 Pro Max' },
+  // 我們自己用感測器錄影量的（capture.html → 焦距掃描，誤差最小在 0.70）
+  { w: 744, h: 1133, dpr: 2, equiv: 24, fNorm: 0.70, name: 'iPad mini 6（實測）' },
 ];
 
 // Android：Chrome 的瀏覽器識別字串已不含型號，要用 Client Hints 取得。
@@ -106,12 +111,24 @@ export async function presetFocal() {
     const h = Math.max(screen.width, screen.height);
     const dpr = Math.round(window.devicePixelRatio);
     const g = IPHONE_GROUPS.find((x) => x.w === w && x.h === h && x.dpr === dpr);
-    const equiv = g ? g.equiv : 26;
-    return { fNorm: mm(equiv), source: 'preset', name: g ? g.name : 'iPhone（未知機型）', sessions: 0 };
+    const fNorm = g ? g.fNorm ?? mm(g.equiv) : mm(26);
+    return { fNorm, source: 'preset', name: g ? g.name : 'iPhone／iPad（未知機型）', sessions: 0 };
   }
   if (isAndroid()) {
     const model = await androidModel();
+    const hit = model ? lookupAndroid(model) : null;
+    if (hit) return { fNorm: hit, source: 'preset', name: `${model}（實測表）`, sessions: 0 };
     return { fNorm: mm(24), source: 'preset', name: model ? `Android ${model}` : 'Android', sessions: 0 };
   }
+  return null;
+}
+
+// Android 型號 → 實測焦距。比對方式照 8th Wall：三星取前 7 碼（SM-G991B → SM-G991），華為取「-」之前，其餘整串比對
+export function lookupAndroid(model) {
+  const m = model.trim().toUpperCase();
+  if (ANDROID_FNORM[m]) return ANDROID_FNORM[m];
+  if (m.startsWith('SM-') && ANDROID_FNORM[m.slice(0, 7)]) return ANDROID_FNORM[m.slice(0, 7)];
+  const base = m.split('-')[0];
+  if (ANDROID_FNORM[base]) return ANDROID_FNORM[base];
   return null;
 }
