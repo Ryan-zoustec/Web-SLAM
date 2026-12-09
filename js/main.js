@@ -10,7 +10,7 @@ import { resolveDepthUrl } from './depth-scale.js';
 const $ = (id) => document.getElementById(id);
 
 // 版本標示：手機上確認載到的是不是最新版（GitHub Pages／Safari 會快取幾分鐘）
-export const APP_VERSION = '2026-12-09 surface-anchor b3';
+export const APP_VERSION = '2026-12-09 scale-steady b4';
 const params = new URLSearchParams(location.search);
 
 const ui = {
@@ -76,13 +76,14 @@ async function main() {
         controller = await startSlam(ui, {
           fov: Number(params.get('fov')) || null,
           videoUrl: params.get('video') || null,
-          maxSize: Number(params.get('size')) || 640,
+          // 行動裝置處理解析度預設 480（iPad 上 640 只有約 12 FPS；畫格數比解析度更影響追蹤穩定與前後判斷）
+          maxSize: Number(params.get('size')) || (navigator.maxTouchPoints > 0 ? 480 : 640),
           sync: params.has('sync'),
           recalibrate: params.has('calibrate'),
           bitmap: params.has('bitmap'), // 強制開快速取像（測 Safari 用）
           legacy: params.has('legacy'), // 用原版 AlvaAR 核心（比較用）
           gpu: params.get('gpu') !== '0', // ?gpu=0 強制用 CPU 光流（比較用）
-          simd: params.has('simd'), // 用 SIMD 版核心
+          simd: !params.has('nosimd'), // 預設用 SIMD 版核心（載入失敗會自動退回）；?nosimd 比較用
           world: params.get('world') || 'sandbox', // 放置內容：sandbox（沙盒世界）或 robot
           depthUrl: resolveDepthUrl(params), // AI 深度 API（?depth=https://… 設定一次會記住）
           noBitmap: params.has('nobitmap'), // 強制關快速取像

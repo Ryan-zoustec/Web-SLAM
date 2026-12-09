@@ -45,6 +45,13 @@ export class DepthScale {
     this.epoch = (this.epoch || 0) + 1; // 地圖尺度改變後，還在路上的舊量測要丟掉
   }
 
+  // 地圖被乘上 s 之後：已累積的量測換算成新單位繼續用（不清空，讓估計越來越穩），還在路上的舊量測丟掉
+  rescaled(s) {
+    this.ratios = this.ratios.map((r) => r / s);
+    if (this.scale) this.scale /= s;
+    this.epoch = (this.epoch || 0) + 1;
+  }
+
   // 現在該不該拍一張（在送畫面給 SLAM 的同時呼叫，確保畫面與姿態是同一幀）
   due(now) {
     return this.enabled && !this.busy && now - this.lastShot > this.intervalMs;

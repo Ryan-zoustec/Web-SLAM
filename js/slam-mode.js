@@ -413,6 +413,7 @@ export async function startSlam(ui, opts = {}) {
     // 核心已把地圖乘上 r.rescaled：網頁端所有世界座標的東西一起縮放（相機也縮放，投影不變，畫面不會跳）
     if (r.rescaled > 0) {
       scaleWorld(r.rescaled);
+      depth.rescaled(r.rescaled); // 已累積的量測換算成新單位，不必重新累積
       scaleFix.pending = false;
       scaleFix.count++;
       scaleFix.lastS = r.rescaled;
@@ -532,19 +533,26 @@ export async function startSlam(ui, opts = {}) {
         reloc.match(meta.relocFrame).then((res) => onRelocResult(res, cam, meta));
       }
 
-      // 持續尺度校正：深度量到的「公尺／單位」偏離 1 超過 3%，就把整張地圖縮放成公尺
-      // 至少來自 3 張不同畫面的量測（中位數）；差 15% 以上一次校正到位，5–15% 只校正一半（避免來回震盪），5% 內不動
-      if (canRescale && depth.scale && !scaleFix.pending && depth.batches >= 3 && depth.ratios.length >= 15 && performance.now() - scaleFix.last > 3000) {
+      // 持續尺度校正：把地圖縮放成公尺。
+      // 第一次（尚未收斂）：3 張畫面的中位數，一次校正到位。
+      // 收斂之後：單張 AI 深度的雜訊有 ±30%，用幾秒的量測就大幅校正會讓整個世界忽大忽小（看起來就是模型前後亂跑）。
+      // 所以改成用最近 60 筆量測（約 8–10 張畫面）的中位數，偏差超過 8% 才動，而且每次最多只改 4%、間隔至少 6 秒，慢慢追。
+      const sinceFix = performance.now() - scaleFix.last;
+      if (canRescale && depth.scale && !scaleFix.pending) {
         const s = THREE.MathUtils.clamp(depth.scale, 0.02, 50);
         const err = Math.abs(Math.log(s));
-        if (err > Math.log(1.05)) {
-          let apply = err > Math.log(1.15) ? s : Math.sqrt(s);
-          // 收斂過一次之後，真實的尺度漂移不會在幾秒內差好幾倍：單次最多改 ±33%，避免被 AI 深度的離群量測（反光、螢幕）帶偏
-          if (scaleFix.converged) apply = THREE.MathUtils.clamp(apply, 0.75, 1.33);
-          if (err < Math.log(1.15)) scaleFix.converged = true;
+        let apply = 0;
+        if (!scaleFix.converged) {
+          if (depth.batches >= 3 && depth.ratios.length >= 15 && sinceFix > 3000) {
+            if (err > Math.log(1.05)) apply = s;
+            scaleFix.converged = true;
+          }
+        } else if (depth.batches >= 8 && depth.ratios.length >= 40 && sinceFix > 6000 && err > Math.log(1.08)) {
+          apply = THREE.MathUtils.clamp(Math.sqrt(s), 0.96, 1.04);
+        }
+        if (apply) {
           scaleFix.pending = true;
           scaleFix.last = performance.now();
-          depth.reset(); // 之後的量測都以新尺度重新累積
           worker.postMessage({ type: 'rescale', s: THREE.MathUtils.clamp(apply, 0.21, 4.9) });
         }
       }
