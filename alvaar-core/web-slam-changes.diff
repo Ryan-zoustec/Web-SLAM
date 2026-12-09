@@ -12,7 +12,7 @@ index 8b8c2ed..9ecb3f3 100755
  }
 \ No newline at end of file
 diff --git a/src/slam/src/system.cpp b/src/slam/src/system.cpp
-index 13be679..27c573e 100755
+index 13be679..3cbd413 100755
 --- a/src/slam/src/system.cpp
 +++ b/src/slam/src/system.cpp
 @@ -1,6 +1,10 @@
@@ -49,7 +49,7 @@ index 13be679..27c573e 100755
  int System::findPlane(int locationPtr, int numIterations)
  {
      cv::Mat mat = processPlane(mapManager_->getCurrentFrameMapPoints(), currFrame_->getTwc(), numIterations);
-@@ -176,167 +196,146 @@ int System::processCameraPose(cv::Mat &image, double timestamp)
+@@ -176,167 +196,147 @@ int System::processCameraPose(cv::Mat &image, double timestamp)
  
  cv::Mat System::processPlane(std::vector<Eigen::Vector3d> mapPoints, Sophus::SE3d Twc, int numIterations)
  {
@@ -62,7 +62,9 @@ index 13be679..27c573e 100755
 +    //  - Output rotation: column 0 = plane normal (pointing to the camera side), columns 1/2 = in-plane axes.
      const long numMapPoints = mapPoints.size();
  
-     if (numMapPoints < 32)
+-    if (numMapPoints < 32)
++    // [Web-SLAM] 20 points are enough with the gravity / PCA checks (original required 32)
++    if (numMapPoints < 20)
      {
 -        if (state_->debug_)
 -        {
@@ -202,7 +204,7 @@ index 13be679..27c573e 100755
          }
 +    }
  
-+    if (inliers.size() < 32)
++    if (inliers.size() < 20)
 +    {
          return cv::Mat();
      }

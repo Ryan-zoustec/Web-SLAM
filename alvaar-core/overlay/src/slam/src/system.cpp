@@ -205,7 +205,8 @@ cv::Mat System::processPlane(std::vector<Eigen::Vector3d> mapPoints, Sophus::SE3
     //  - Output rotation: column 0 = plane normal (pointing to the camera side), columns 1/2 = in-plane axes.
     const long numMapPoints = mapPoints.size();
 
-    if (numMapPoints < 32)
+    // [Web-SLAM] 20 points are enough with the gravity / PCA checks (original required 32)
+    if (numMapPoints < 20)
     {
         return cv::Mat();
     }
@@ -285,7 +286,7 @@ cv::Mat System::processPlane(std::vector<Eigen::Vector3d> mapPoints, Sophus::SE3
         }
     }
 
-    if (inliers.size() < 32)
+    if (inliers.size() < 20)
     {
         return cv::Mat();
     }
