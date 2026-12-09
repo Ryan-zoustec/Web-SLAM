@@ -87,9 +87,14 @@ export class PosePredictor {
     } else {
       camera.quaternion.copy(this.q);
     }
-    // 位置：往前預測到現在
+    // 位置：往前預測到現在。
+    // 單眼 SLAM 在鏡頭前後方向（靠近、拉遠）的位置估計最不穩，速度也最抖；
+    // 直接外插會把抖動放大成模型前後滑動，所以前後分量只保留 30%，左右上下照常預測。
     const ahead = predictPosition ? Math.min(0.12, Math.max(0, (now - this.frameTime) / 1000)) : 0;
-    camera.position.copy(this.pos).addScaledVector(this.vel, ahead);
+    const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(this.q);
+    const vf = this.vel.dot(fwd);
+    const vPred = this.vel.clone().addScaledVector(fwd, -vf * 0.7);
+    camera.position.copy(this.pos).addScaledVector(vPred, ahead);
     camera.updateMatrixWorld();
   }
 }

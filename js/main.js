@@ -8,6 +8,9 @@ import { requestSensorPermission, startSensors } from './sensors.js';
 import { resolveDepthUrl } from './depth-scale.js';
 
 const $ = (id) => document.getElementById(id);
+
+// 版本標示：手機上確認載到的是不是最新版（GitHub Pages／Safari 會快取幾分鐘）
+export const APP_VERSION = '2026-12-09 surface-anchor b2';
 const params = new URLSearchParams(location.search);
 
 const ui = {
@@ -44,6 +47,7 @@ let controller = null;
 
 async function main() {
   if (!window.isSecureContext) $('secure-warning').hidden = false;
+  $('version').textContent = `版本 ${APP_VERSION}`;
 
   const forceSlam = params.has('slam') || params.has('video');
   const useXR = !forceSlam && (await isXRSupported());
