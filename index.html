@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1,user-scalable=no,viewport-fit=cover">
+<title>Web 平面 AR</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="css/style.css">
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js"
+  }
+}
+</script>
+</head>
+<body>
+<div id="stage"></div>
+<canvas id="points"></canvas>
+
+<div id="overlay">
+  <div id="intro" class="panel">
+    <h1>Web 平面 AR</h1>
+    <p>偵測地面或桌面，把 Three.js 模型放上去並持續追蹤。</p>
+    <p id="mode-label" class="mode">偵測裝置中…</p>
+    <p id="secure-warning" class="warn" hidden>這個頁面不是 HTTPS，手機無法開啟相機。請用 https:// 網址開啟。</p>
+    <button id="start" disabled>開始</button>
+    <p class="hint" id="mode-switch" hidden><a href="?slam">改用相機 SLAM 模式</a></p>
+  </div>
+
+  <div id="hud" hidden>
+    <div id="status">準備中…</div>
+    <div id="toolbar">
+      <button data-act="smaller" aria-label="縮小">－</button>
+      <button data-act="bigger" aria-label="放大">＋</button>
+      <button data-act="reset">重設</button>
+      <button data-act="exit" id="exit-btn" hidden>結束</button>
+    </div>
+    <div id="badge"></div>
+  </div>
+</div>
+
+<script type="module" src="js/main.js"></script>
+</body>
+</html>
