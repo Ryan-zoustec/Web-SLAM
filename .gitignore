@@ -1,2 +1,5 @@
 certs/
 __pycache__/
+
+# 本機測試影片（拍到私人環境，不公開）
+test-videos/
