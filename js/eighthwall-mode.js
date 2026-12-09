@@ -15,6 +15,7 @@ let holder = null;
 let reticle = null;
 let userScale = 1;
 let baseScale = 1;
+let scaleMode = '';
 
 function requestMotion() {
   const asks = [];
@@ -34,7 +35,9 @@ $('start').addEventListener('click', async () => {
   $('bar').hidden = false;
   status('慢慢移動手機，讓它看到桌面或地面');
 
-  XR8.XrController.configure({ scale: 'responsive' });
+  const absolute = $('absolute').checked;
+  scaleMode = absolute ? '絕對尺度' : '相對尺度';
+  XR8.XrController.configure({ scale: absolute ? 'absolute' : 'responsive' });
   XR8.addCameraPipelineModules([
     XR8.GlTextureRenderer.pipelineModule(), // 相機畫面
     XR8.Threejs.pipelineModule(), // three.js 場景
@@ -120,7 +123,7 @@ function place(hit) {
   // 朝向：沙盒正面對著相機（只轉水平方向）
   const to = camera.position.clone().sub(hit.position);
   holder.rotation.set(0, Math.atan2(to.x, to.z), 0);
-  status(`沙盒已放置（${hitName(hit.type)}）· 點別處可移動`);
+  status(`沙盒已放置（${hitName(hit.type)}、${scaleMode}）· 點別處可移動`);
 }
 
 function applyScale() {
