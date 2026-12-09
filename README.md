@@ -56,6 +56,18 @@
 
 做不到的部分：IMU 沒有放進 SLAM 的最佳化裡（要改 AlvaAR 的 C++ 重新編譯），所以快速移動時仍會追丟、沒有真實尺度；AlvaAR 仍是單執行緒、只用 CPU。AlvaAR 內建的 `findCameraPoseWithIMU` 只是直接拿手機姿態當旋轉、沒有真的融合，所以沒用。
 
+## 追蹤中斷後把模型抓回原位（畫面比對重新定位）
+
+放置模型時拍下參考畫面（之後從不同角度最多再存 8 張），記住兩個點在畫面上的位置：放置點、模型正前方一點。AlvaAR 追丟重建地圖後，拿新畫面和參考畫面比對：
+
+1. ORB 特徵（參考畫面 3 種尺度）＋漢明距離比對＋比例測試
+2. RANSAC 求單應性：模型放在平面上，平面上的點在兩張畫面之間剛好是單應性關係
+3. 兩個點換算到新畫面 → 投到新地圖的平面 → 位置、朝向（兩點連線）、大小（兩點距離）全部還原
+
+找不到（8 秒內比對不到）才改用「模型在畫面上的位置」接回。影像比對用 jsfeat（MIT，`vendor/jsfeat/`），在獨立 Worker 執行，比對一次約 10–20 ms。
+
+實測（測試影片、模擬中斷 3 次）：3 次都比對成功，約 0.7–1.2 秒放回，對應點 23–58 個。主控台可用 `__slamDebug.simulateTrackingLoss()` 模擬中斷。
+
 ## AI 深度 API（真實尺度）
 
 `depth-server/` 是跑在本機 GPU 上的深度預測服務（Depth Anything V2 Metric 室內 Small，Apache-2.0）。網頁每約 1.5 秒送一張關鍵幀與平面上幾個點的位置，伺服器回傳那些點的公尺深度；網頁比較 SLAM 距離與公尺深度，得出「1 單位 = 幾公尺」，模型就以實際 30 公分高擺放。非同步、低頻率，伺服器慢或斷線都不影響追蹤。
@@ -100,6 +112,8 @@ js/pose-filter.js     顯示用姿態：陀螺儀預測旋轉、位置去抖動�
 js/fov-presets.js     相機視角來源：機型預設表、儲存與可信度
 js/fov-calibration.js 原地轉動校正視角
 js/depth-scale.js     呼叫 AI 深度 API，估計真實尺度
+js/relocalizer.js     重新定位：拍參考畫面、送去比對
+js/reloc-worker.js    重新定位 Worker：ORB 比對、RANSAC 單應性
 depth-server/         AI 深度 API 伺服器（Python、GPU）
 alvaar-core/          修改過的 AlvaAR 核心原始碼（陀螺儀輔助），由 GitHub Actions 編譯
 js/xr-mode.js         WebXR 路線

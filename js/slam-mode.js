@@ -10,6 +10,7 @@ import { PosePredictor } from './pose-filter.js';
 import { loadFocal, saveFocal, presetFocal, describeFocal } from './fov-presets.js';
 import { runRotationCalibration } from './fov-calibration.js';
 import { DepthScale } from './depth-scale.js';
+import { Relocalizer } from './relocalizer.js';
 
 const STATUS_TRACKING = 1;
 const STATUS_RESET = 2;
@@ -204,6 +205,12 @@ export async function startSlam(ui, opts = {}) {
   // 伺服器 AI 深度 → 真實尺度（有設定 ?depth= 才啟用）
   const depth = new DepthScale(opts.depthUrl);
   const MODEL_HEIGHT_M = 0.3; // 有真實尺度時，模型高 30 公分
+  // 重新定位：放置時拍下參考畫面（放置點＋模型正前方一點），地圖重建後用平面單應性找回位置、朝向、大小
+  const reloc = new Relocalizer();
+  let mapEpoch = 0; // 每次 AlvaAR 重建地圖 +1（不同地圖的座標不能比較）
+  let recoverStart = 0;
+  let lastRefCheck = 0;
+  const RELOC_FALLBACK_MS = 8000; // 這麼久還比對不到，就改用「模型在畫面上的位置」放回
   let pendingReplace = null; // 追蹤中斷後要自動放回的模型位置
   let resetCount = 0; // AlvaAR 重建地圖（追蹤中斷）的次數
   const HOLD_MS = 3000; // 追蹤短暫遺失時，靠陀螺儀維持顯示的時間
@@ -218,7 +225,7 @@ export async function startSlam(ui, opts = {}) {
   let coverage = new ScanCoverage(scanTarget);
   const fusion = new PlaneFusion();
   let calib = new FocalCalibrator();
-  const debug = (window.__slamDebug = { counts: {}, planes: { found: 0, none: 0 }, fusion, camera, slamCam, holder, depth });
+  const debug = (window.__slamDebug = { counts: {}, planes: { found: 0, none: 0 }, fusion, camera, slamCam, holder, depth, reloc });
 
   const raycaster = new THREE.Raycaster();
   const tiles = new CoverageTiles(scene);
@@ -373,7 +380,8 @@ export async function startSlam(ui, opts = {}) {
         if (pendingReplace) {
           // 追蹤中斷後自動復原：不用重新掃描，找到平面就把模型放回原來在畫面上的位置
           phase = 'recover';
-          ui.setStatus('追蹤已重建，正在找回平面…');
+          recoverStart = performance.now();
+          ui.setStatus(reloc.count ? '追蹤已重建，比對放置點畫面中…' : '追蹤已重建，正在找回平面…');
         } else {
           phase = 'scan';
           ui.scan.show();
@@ -397,9 +405,8 @@ export async function startSlam(ui, opts = {}) {
         const camFwd = new THREE.Vector3(0, 0, -1).applyQuaternion(slamCam.quaternion);
         // 沒有重力感測器時的法向量先驗：掃描期間視線方向的平均（取反向）
         if (!upWorld && (phase === 'scan' || phase === 'recover' || !fusion.prior)) {
-          // 修改版核心的平面方向是可靠的（第一欄 = 法向量，朝相機那側）；原版只能用視線方向近似
-          const nCore = core === 'sensors' ? new THREE.Vector3(pl[0], -pl[1], -pl[2]) : null;
-          const target = nCore && nCore.lengthSq() > 0.5 ? nCore.normalize() : camFwd.clone().negate();
+          // 沒有重力時，核心的平面方向（RANSAC 找主平面）實測會抓到別的面，這裡改用視線方向近似；有重力的手機不走這裡
+          const target = camFwd.clone().negate();
           fusion.prior = fusion.prior ? fusion.prior.lerp(target, 0.1).normalize() : target;
         }
         if (upWorld && Number.isFinite(p.x)) {
@@ -414,25 +421,23 @@ export async function startSlam(ui, opts = {}) {
           }
         }
         fusion.add(p, upWorld, slamCam.position);
-        if (phase === 'recover' && fusion.ready) {
-          // 模型此刻（靠陀螺儀維持）在畫面上的位置 → 新地圖裡同一個畫面位置的平面點
+        // 備用：沒有參考畫面、或比對了 8 秒還找不到 → 用「模型此刻在畫面上的位置」放回
+        if (phase === 'recover' && fusion.ready && (reloc.count === 0 || performance.now() - recoverStart > RELOC_FALLBACK_MS)) {
           const ndc = holder.position.clone().project(camera);
           const at = coasting
             ? new THREE.Vector2(THREE.MathUtils.clamp(ndc.x, -0.9, 0.9), THREE.MathUtils.clamp(ndc.y, -0.9, 0.9))
             : pendingReplace.ndc;
           raycaster.setFromCamera(at, slamCam);
           const hit = fusion.intersect(raycaster.ray.origin, raycaster.ray.direction) || fusion.center;
-          userScale = pendingReplace.userScale;
-          pendingReplace = null;
-          tiles.visible = false;
-          // 切換到新地圖：顯示相機改用新座標
-          coasting = false;
-          predictor.reset();
-          predictor.update(slamCam.position, slamCam.quaternion, meta?.imuQ, meta?.t0 ?? performance.now(), sceneScale());
-          predictor.apply(camera, sensors.qReady ? sensors.q : null, performance.now());
-          place(hit, slamCam);
-          ui.setStatus('已接回新地圖');
+          finishRecover(hit, slamCam, meta, {});
+          ui.setStatus(reloc.count ? '畫面比對不到，已依畫面位置接回' : '已接回新地圖');
         }
+      }
+
+      if (meta?.relocFrame && phase === 'recover' && fusion.ready) {
+        const cam = slamCam.clone(); // 這一幀的姿態（比對結果回來時相機已經移動）
+        cam.updateMatrixWorld();
+        reloc.match(meta.relocFrame).then((res) => onRelocResult(res, cam, meta));
       }
 
       if (meta?.depthShot && fusion.ready) {
@@ -453,6 +458,7 @@ export async function startSlam(ui, opts = {}) {
       reticle.visible = false;
       if (r.status === STATUS_RESET) {
         resetCount++;
+        mapEpoch++;
         debug.resets = resetCount;
         // AlvaAR 重建地圖後座標系不同，舊的平面與位置都失效。
         // 若模型已放置：記下它在畫面上的位置，新地圖建好、找到平面後自動放回去
@@ -532,7 +538,9 @@ export async function startSlam(ui, opts = {}) {
       depth.capture(video, crop);
       depthShot = true;
     }
-    pendingMeta = { imuQ: sensors.qReady ? sensors.q.clone() : null, t0, synced: syncMode, depthShot };
+    // 重新定位：地圖重建後，與這張 SLAM 畫面同一瞬間拍下，拿去和參考畫面比對
+    const relocFrame = phase === 'recover' && tracking && fusion.ready && reloc.due(t0) ? reloc.grab(video, crop) : null;
+    pendingMeta = { imuQ: sensors.qReady ? sensors.q.clone() : null, t0, synced: syncMode, depthShot, relocFrame };
     busy = true;
     const msg = { type: 'frame', findPlane, iterations: 120, wantPoints: phase === 'scan', sensors: sensorPacket() };
 
@@ -587,19 +595,71 @@ export async function startSlam(ui, opts = {}) {
     return out;
   }
 
-  function place(point, cam = camera) {
+  // opts.baseScale：指定大小（重新定位時沿用原本的實際大小）
+  // opts.yawDir：模型正面要朝的世界方向（重新定位時沿用原本的朝向）；沒給就面向使用者
+  // opts.keepRefs：保留參考畫面（重新定位）；使用者重新放置時會清掉重拍
+  function place(point, cam = camera, opts = {}) {
     anchor.copy(point);
     // 有 AI 深度算出的真實尺度：模型高 30 公分；沒有：高約為相機到平面距離的 35%
-    baseScale = depth.scale ? MODEL_HEIGHT_M / depth.scale : cam.position.distanceTo(point) * 0.35;
+    baseScale = opts.baseScale ?? (depth.scale ? MODEL_HEIGHT_M / depth.scale : cam.position.distanceTo(point) * 0.35);
     applyModelScale();
     holder.position.copy(point);
     holder.quaternion.setFromUnitVectors(Z, fusion.normal);
     holder.updateMatrixWorld(true);
-    const local = upright.worldToLocal(cam.position.clone());
-    model.root.rotation.y = Math.atan2(local.x, local.z); // 面向使用者
+    const target = opts.yawDir ? point.clone().add(opts.yawDir) : cam.position.clone();
+    const local = upright.worldToLocal(target).sub(upright.worldToLocal(point.clone()));
+    model.root.rotation.y = Math.atan2(local.x, local.z);
     holder.visible = true;
     phase = 'placed';
+    if (!opts.keepRefs) {
+      reloc.clear();
+      captureReference(cam);
+    }
     ui.setStatus(depth.scale ? '已放置（實際高 30 公分）。點其他位置可移動模型' : '已放置。點其他位置可移動模型');
+  }
+
+  // 模型正前方一點（在平面上、距離 = 0.5 × 模型基準大小）
+  function forwardPoint() {
+    holder.updateMatrixWorld(true);
+    const dir = new THREE.Vector3(0, 0, 1).transformDirection(model.root.matrixWorld);
+    dir.addScaledVector(fusion.normal, -dir.dot(fusion.normal)).normalize();
+    return holder.position.clone().addScaledVector(dir, 0.5 * baseScale);
+  }
+
+  // 拍一張參考畫面：記下放置點與正前方點在畫面上的位置
+  function captureReference(cam) {
+    if (!fusion.ready) return;
+    cam.updateMatrixWorld();
+    const pts = [holder.position.clone(), forwardPoint()].map((p) => p.project(cam));
+    if (pts.some((p) => Math.abs(p.x) > 0.95 || Math.abs(p.y) > 0.95 || p.z > 1)) return; // 不在畫面內
+    const dir = new THREE.Vector3(0, 0, -1).applyQuaternion(cam.quaternion);
+    reloc.addReference(reloc.grab(video, crop), pts, { dir, epoch: mapEpoch });
+  }
+
+  // 重新定位比對結果：兩個點投到新地圖的平面 → 位置、朝向、大小都還原
+  function onRelocResult(res, cam, meta) {
+    if (phase !== 'recover' || !res.found || !fusion.ready) return;
+    const hits = res.points.map((p) => {
+      raycaster.setFromCamera(p, cam);
+      return fusion.intersect(raycaster.ray.origin, raycaster.ray.direction);
+    });
+    if (!hits[0] || !hits[1]) return;
+    const len = hits[0].distanceTo(hits[1]);
+    if (!(len > 1e-6)) return;
+    finishRecover(hits[0], cam, meta, { baseScale: len / 0.5, yawDir: hits[1].clone().sub(hits[0]) });
+    ui.setStatus(`已依畫面比對放回原位（對應點 ${res.inliers}）`);
+  }
+
+  // 切換到新地圖並放回模型
+  function finishRecover(hit, cam, meta, opts) {
+    userScale = pendingReplace ? pendingReplace.userScale : userScale;
+    pendingReplace = null;
+    tiles.visible = false;
+    coasting = false;
+    predictor.reset();
+    predictor.update(cam.position, cam.quaternion, meta?.imuQ, meta?.t0 ?? performance.now(), sceneScale());
+    predictor.apply(camera, sensors.qReady ? sensors.q : null, performance.now());
+    place(hit, cam, { ...opts, keepRefs: true });
   }
 
   function loop(t) {
@@ -626,6 +686,13 @@ export async function startSlam(ui, opts = {}) {
         reticle.scale.setScalar(camera.position.distanceTo(hit) * 1.2);
         reticle.visible = true;
       } else reticle.visible = false;
+    }
+
+    // 從不同角度多存幾張參考畫面（最多 6 張），重新定位時不論從哪個方向看都比較容易比對到
+    if (phase === 'placed' && tracking && !lost && now - lastRefCheck > 1000 && reloc.count < reloc.maxRefs) {
+      lastRefCheck = now;
+      const dir = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion);
+      if (reloc.needsMoreRefs(dir, mapEpoch)) captureReference(camera);
     }
 
     if (phase === 'placed' && depth.scale) {
@@ -690,6 +757,11 @@ export async function startSlam(ui, opts = {}) {
     video.requestVideoFrameCallback(onVideoFrame);
   }
   const frameTimer = setInterval(sendFrame, 33);
+  // 除錯用：模擬一次「追蹤中斷、地圖重建」（主控台呼叫 __slamDebug.simulateTrackingLoss()）
+  debug.simulateTrackingLoss = () => {
+    worker.postMessage({ type: 'reset' });
+    onResult({ data: { type: 'result', status: STATUS_RESET, pose: null, plane: null, points: [], ms: 0 } });
+  };
   requestAnimationFrame(loop);
   window.addEventListener('pointerup', onTap);
   window.addEventListener('resize', onResize);
@@ -699,6 +771,7 @@ export async function startSlam(ui, opts = {}) {
       worker.postMessage({ type: 'reset' });
       pendingReplace = null;
       coasting = false;
+      reloc.clear();
       resetMapState();
       predictor.reset();
       ui.scan.show();
