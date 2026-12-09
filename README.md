@@ -226,3 +226,12 @@ python server.py
 `vendor/alvaar/alva_ar.js` 來自 [AlvaAR](https://github.com/alanross/AlvaAR)（Alan Ross，GPL-3.0，原始碼在該 repo 的 `src/`）。公開發佈的網頁會把這個檔案傳到使用者瀏覽器，等同「散布」，因此適用 GPL。
 本專案把 AlvaAR 限制在 `js/slam-worker.js` 這個 Worker 裡，與主程式只用 `postMessage` 交換影像像素與 4×4 矩陣，方便日後把定位模組整個換掉（例如自行開發、改用後端定位或商用 SDK）。
 這種切分能否讓其他程式碼不受 GPL 約束，屬於法律判斷，正式商用前請諮詢律師。內部測試、不對外發佈時不受影響。
+
+## 模型偏移量測（測試影片）
+
+用一段原始相機影片，量「程式畫出的放置點」與「影片裡的真實位置」差多少像素：
+
+1. 影片放在 `test-videos/`（已加入 .gitignore，不公開），用 `?video=test-videos/xxx.mp4&scan=30` 開測試頁。
+2. 主控台：完成掃描後執行 `__slamDebug.measure.start()`，再點螢幕放置；之後每一幀都會記錄控制點投影到原始影片的像素座標。
+3. 把 `__slamDebug.measure.rows` 存成 JSON，執行 `python tools/measure_drift.py test-videos/xxx.mp4 rows.json`。
+   工具以放置那一幀為參考，用 SIFT＋RANSAC 平面單應性算出每一幀放置點的真實位置，輸出誤差統計與 HTML 圖表。

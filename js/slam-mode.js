@@ -396,6 +396,7 @@ export async function startSlam(ui, opts = {}) {
     if (r.type !== 'result') return;
     busy = false;
     const meta = pendingMeta;
+    if (r.status !== STATUS_TRACKING) measureFrame(meta, false);
     tel.frame(r.status === STATUS_TRACKING);
     if (r.status !== STATUS_TRACKING && tracking && !lostSince) {
       lostSince = performance.now();
@@ -472,6 +473,7 @@ export async function startSlam(ui, opts = {}) {
       tracking = true;
       applyPose(r.pose, slamCam);
       slamCam.updateMatrixWorld();
+      measureFrame(meta, true);
       lastTrackT = performance.now();
       if (!coasting) predictor.update(slamCam.position, slamCam.quaternion, meta?.imuQ, meta?.t0 ?? performance.now(), sceneScale());
 
@@ -684,7 +686,7 @@ export async function startSlam(ui, opts = {}) {
       canDepthInit && depth.enabled && phase === 'init' && !tracking && !depthInit.busy && t0 - depthInit.lastTry > 500;
     const depthInitShot = wantDepthInit ? depth.captureInit(video, crop) : null;
     if (wantDepthInit) depthInit.lastTry = t0;
-    pendingMeta = { imuQ: sensors.qReady ? sensors.q.clone() : null, t0, synced: syncMode, depthShot, relocFrame, depthInitShot };
+    pendingMeta = { imuQ: sensors.qReady ? sensors.q.clone() : null, t0, synced: syncMode, depthShot, relocFrame, depthInitShot, vt: video.currentTime };
     busy = true;
     const msg = { type: 'frame', findPlane, iterations: 120, wantPoints: phase === 'scan', sensors: sensorPacket(), wantKeypoints: !!depthInitShot };
 
@@ -823,6 +825,30 @@ export async function startSlam(ui, opts = {}) {
   }
 
   // 面錨點的控制點（世界座標）：沙盒是中心、前緣中點、四角；機器人是腳底中心、正前方一點
+  // 量測用（測試影片）：每一幀把模型控制點（中心＋四角…）用「這一幀的 SLAM 姿態」投影回原始影片的像素座標，
+  // 離線再用影像比對算出真實位置，差值就是模型偏移（tools/measure_drift.py）。
+  // 主控台：__slamDebug.measure.start() 開始記錄；__slamDebug.measure.rows 取資料
+  const measure = (debug.measure = {
+    on: false,
+    rows: [],
+    start() {
+      this.rows = [];
+      this.on = true;
+    },
+  });
+  function measureFrame(meta, ok) {
+    if (!measure.on || !meta || phase !== 'placed' && phase !== 'recover') return;
+    const row = { vt: +meta.vt.toFixed(4), ok, phase, pts: null, dist: null };
+    if (ok && phase === 'placed') {
+      row.pts = controlPointsWorld().map((p) => {
+        const n = p.clone().project(slamCam);
+        return [+(crop.sx + ((n.x + 1) / 2) * crop.sw).toFixed(1), +(crop.sy + ((1 - n.y) / 2) * crop.sh).toFixed(1), n.z < 1];
+      });
+      row.dist = +slamCam.position.distanceTo(holder.position).toFixed(4);
+    }
+    measure.rows.push(row);
+  }
+
   function controlPointsWorld() {
     holder.updateMatrixWorld(true);
     return model.localPoints.map(([x, z]) => model.root.localToWorld(new THREE.Vector3(x, 0, z)));
