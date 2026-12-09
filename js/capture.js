@@ -2,7 +2,13 @@
 // 錄完上傳到深度伺服器 /record/<名稱>/file/…（video.mp4 或 video.webm、capture.json）；失敗時提供下載。
 // 電腦端：python tools/capture_to_test.py test-videos/arcore/<名稱> → 測試影片＋感測器紀錄（track.json）。
 import { resolveDepthUrl } from './depth-scale.js';
-import { requestSensorPermission } from './sensors.js';
+// 不引用 sensors.js（它依賴 three.js，這頁沒有載入 three）
+function requestSensorPermission() {
+  const asks = [];
+  if (typeof DeviceMotionEvent !== 'undefined' && DeviceMotionEvent.requestPermission) asks.push(DeviceMotionEvent.requestPermission());
+  if (typeof DeviceOrientationEvent !== 'undefined' && DeviceOrientationEvent.requestPermission) asks.push(DeviceOrientationEvent.requestPermission());
+  return Promise.allSettled(asks);
+}
 
 const $ = (id) => document.getElementById(id);
 const KEY = 'webslam.recordServer';
