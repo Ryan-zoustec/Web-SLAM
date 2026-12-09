@@ -103,6 +103,33 @@ export class DepthScale {
     }
   }
 
+  // 深度初始化用：另外拍一張（與 SLAM 處理畫面同樣裁切），不影響尺度估計那張
+  captureInit(video, crop) {
+    if (!this.initCanvas) this.initCanvas = document.createElement('canvas');
+    const c = this.initCanvas;
+    const k = this.longSide / Math.max(crop.sw, crop.sh);
+    c.width = Math.round(crop.sw * k);
+    c.height = Math.round(crop.sh * k);
+    c.getContext('2d').drawImage(video, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, c.width, c.height);
+    return c;
+  }
+
+  // 查一張畫面上多個點的公尺深度。uv：[{u, v}]（0–1）。回傳與 uv 同順序的深度陣列（失敗為 null）
+  async depthsAt(canvas, uv) {
+    const blob = await new Promise((res) => canvas.toBlob(res, 'image/jpeg', 0.85));
+    const q = uv.map((p) => `${p.u.toFixed(4)},${p.v.toFixed(4)}`).join(';');
+    const t0 = performance.now();
+    const resp = await fetch(`${this.url}/depth?points=${encodeURIComponent(q)}`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'image/jpeg' },
+      body: blob,
+    });
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const data = await resp.json();
+    this.lastRoundTrip = performance.now() - t0;
+    return data.depths;
+  }
+
   describe() {
     if (!this.enabled) return '';
     if (this.error) return ` · 深度 API 連不上（${this.error}）`;

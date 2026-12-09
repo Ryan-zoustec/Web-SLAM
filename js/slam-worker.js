@@ -10,6 +10,7 @@ import { GpuKlt } from './gpu-klt.js';
 
 let alva = null;
 let gpu = null; // WebGPU 光流（金字塔 KLT）；沒有就用核心裡的 CPU 版
+let pendingDepthInit = null; // 主程式送來的深度初始化資料，在下一幀處理前套用
 let core = 'legacy';
 let width = 0;
 let height = 0;
@@ -44,7 +45,8 @@ self.onmessage = async (e) => {
         gpu = await GpuKlt.create(m.width, m.height);
       }
       const { fx, fy, cx, cy } = alva.intrinsics;
-      self.postMessage({ type: 'ready', intrinsics: { fx, fy, cx, cy }, core, gpu: !!gpu });
+      const depthInit = core === 'sensors' && typeof alva.initFromDepth === 'function';
+      self.postMessage({ type: 'ready', intrinsics: { fx, fy, cx, cy }, core, gpu: !!gpu, depthInit });
     } catch (err) {
       self.postMessage({ type: 'error', message: String((err && err.message) || err) });
     }
@@ -55,6 +57,13 @@ self.onmessage = async (e) => {
 
   if (m.type === 'frame') {
     const t0 = performance.now();
+
+    // 深度初始化：在兩幀之間套用（不能插在 GPU 光流的前後半段中間）
+    let depthInitUsed = null;
+    if (pendingDepthInit) {
+      depthInitUsed = alva.initFromDepth(pendingDepthInit);
+      pendingDepthInit = null;
+    }
 
     let pixels;
     if (m.bitmap) {
@@ -111,7 +120,10 @@ self.onmessage = async (e) => {
       points = alva.getFramePoints();
     }
 
-    const reply = { type: 'result', status, pose, plane, planeRequest: m.findPlane, points, ms: performance.now() - t0, gpuMs };
+    // 初始化中、主程式要做深度初始化：附上這一幀的特徵點（編號＋像素位置）
+    const keypoints = m.wantKeypoints && status === 3 && typeof alva.getFrameKeypoints === 'function' ? Array.from(alva.getFrameKeypoints()) : null;
+
+    const reply = { type: 'result', status, pose, plane, planeRequest: m.findPlane, points, ms: performance.now() - t0, gpuMs, keypoints, depthInitUsed };
     if (m.buffer) {
       reply.buffer = m.buffer;
       self.postMessage(reply, [m.buffer]);
@@ -123,6 +135,11 @@ self.onmessage = async (e) => {
 
   if (m.type === 'reset') {
     alva.reset();
+    pendingDepthInit = null;
+  }
+
+  if (m.type === 'initFromDepth') {
+    pendingDepthInit = new Float32Array(m.data);
   }
 
   // 測試用：讓修改版核心進入「追丟、保留地圖、重新定位中」狀態

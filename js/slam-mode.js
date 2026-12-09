@@ -202,6 +202,8 @@ export async function startSlam(ui, opts = {}) {
   let lastTrackT = 0; // 最後一次成功追蹤的時間
   let core = 'legacy'; // 'sensors'：本專案修改過的 AlvaAR（陀螺儀輔助）；'legacy'：原版
   let gpuFlow = false; // 光流在 WebGPU 上算
+  let canDepthInit = false; // 核心支援深度初始化
+  const depthInit = { busy: false, lastTry: 0, points: 0 };
   let gpuMs = 0;
   let lastSentImuQ = null; // 上一張送出畫面時的陀螺儀姿態（算兩幀之間的轉動量）
   let coasting = false; // 地圖重建期間：模型留在畫面上，靠陀螺儀維持
@@ -263,6 +265,7 @@ export async function startSlam(ui, opts = {}) {
         if (e.data.type === 'ready') {
           core = e.data.core || 'legacy';
           gpuFlow = !!e.data.gpu;
+          canDepthInit = !!e.data.depthInit;
           debug.gpu = gpuFlow;
           debug.core = core;
           resolve(e.data.intrinsics);
@@ -376,6 +379,34 @@ export async function startSlam(ui, opts = {}) {
 
     dotCtx.clearRect(0, 0, cw, ch);
     if (phase === 'restarting') return;
+
+    if (r.depthInitUsed > 0) {
+      depthInit.points = r.depthInitUsed;
+      debug.depthInit = r.depthInitUsed;
+      ui.setStatus(`已用 AI 深度完成初始化（${r.depthInitUsed} 點，公尺單位）`);
+    }
+    // 送特徵點去查深度：拿到後交給核心初始化（不必左右平移）
+    if (meta?.depthInitShot && r.keypoints && r.keypoints.length >= 120 && r.status === 3 && !depthInit.busy) {
+      const kp = r.keypoints; // [id, x, y] * n
+      const n = Math.min(kp.length / 3, 300);
+      const uv = [];
+      for (let i = 0; i < n; i++) uv.push({ u: kp[i * 3 + 1] / pw, v: kp[i * 3 + 2] / ph });
+      depthInit.busy = true;
+      depth
+        .depthsAt(meta.depthInitShot, uv)
+        .then((ds) => {
+          const data = new Float32Array(n * 4);
+          for (let i = 0; i < n; i++) {
+            data[i * 4] = kp[i * 3];
+            data[i * 4 + 1] = kp[i * 3 + 1];
+            data[i * 4 + 2] = kp[i * 3 + 2];
+            data[i * 4 + 3] = typeof ds[i] === 'number' ? ds[i] : -1;
+          }
+          if (phase === 'init') worker.postMessage({ type: 'initFromDepth', data: data.buffer }, [data.buffer]);
+        })
+        .catch((err) => (depth.error = err && err.message ? err.message : String(err)))
+        .finally(() => (depthInit.busy = false));
+    }
 
     if (r.status === STATUS_TRACKING) {
       if (relocalizing) {
@@ -513,7 +544,12 @@ export async function startSlam(ui, opts = {}) {
           ui.setStatus('追蹤中斷，請左右平移手機重新建立');
         }
       } else if (phase === 'init') {
-        const base = sensors.upReady ? '鏡頭朝下對準地面，左右平移手機' : '鏡頭朝下對準地面或桌面，左右平移手機';
+        const base =
+          canDepthInit && depth.enabled
+            ? 'AI 深度初始化中…（對準地面或桌面，不用平移）'
+            : sensors.upReady
+              ? '鏡頭朝下對準地面，左右平移手機'
+              : '鏡頭朝下對準地面或桌面，左右平移手機';
         ui.setStatus(pendingReplace ? `${base}（模型會自動放回）` : base);
       } else {
         ui.setStatus('追蹤暫時遺失，請回到剛才的畫面');
@@ -565,9 +601,14 @@ export async function startSlam(ui, opts = {}) {
     }
     // 重新定位：地圖重建後，與這張 SLAM 畫面同一瞬間拍下，拿去和參考畫面比對
     const relocFrame = phase === 'recover' && tracking && fusion.ready && reloc.due(t0) ? reloc.grab(video, crop) : null;
-    pendingMeta = { imuQ: sensors.qReady ? sensors.q.clone() : null, t0, synced: syncMode, depthShot, relocFrame };
+    // 深度初始化：初始化階段每 0.5 秒拍一張，核心處理完這一幀時順便回傳它的特徵點
+    const wantDepthInit =
+      canDepthInit && depth.enabled && phase === 'init' && !tracking && !depthInit.busy && t0 - depthInit.lastTry > 500;
+    const depthInitShot = wantDepthInit ? depth.captureInit(video, crop) : null;
+    if (wantDepthInit) depthInit.lastTry = t0;
+    pendingMeta = { imuQ: sensors.qReady ? sensors.q.clone() : null, t0, synced: syncMode, depthShot, relocFrame, depthInitShot };
     busy = true;
-    const msg = { type: 'frame', findPlane, iterations: 120, wantPoints: phase === 'scan', sensors: sensorPacket() };
+    const msg = { type: 'frame', findPlane, iterations: 120, wantPoints: phase === 'scan', sensors: sensorPacket(), wantKeypoints: !!depthInitShot };
 
     if (useBitmap) {
       // 快速路徑：瀏覽器在背景裁切、縮小成處理用的尺寸，Worker 裡再讀像素（主執行緒不卡）
