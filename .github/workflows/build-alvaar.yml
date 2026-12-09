@@ -1,0 +1,90 @@
+# 在雲端編譯修改過的 AlvaAR 核心（陀螺儀輔助追蹤、追丟緩衝、平面偵測修正）。
+# 抓 AlvaAR 原始碼的固定版本 → 套上 alvaar-core/overlay/ 的修改 → 用 Emscripten 編成 alva_ar.js（WebAssembly）。
+# 產物放在 Actions 的 artifact「alva_ar_webslam」，下載後放到 vendor/alvaar-sensors/alva_ar.js。
+name: Build AlvaAR core
+
+on:
+  workflow_dispatch:
+  push:
+    paths:
+      - 'alvaar-core/**'
+      - '.github/workflows/build-alvaar.yml'
+
+env:
+  ALVAAR_REF: 7796af500ee92001ac2a9888363ff64d7a3bee75
+  EMSDK_VERSION: 3.1.24
+
+jobs:
+  build:
+    runs-on: ubuntu-22.04
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Checkout AlvaAR source
+        uses: actions/checkout@v4
+        with:
+          repository: alanross/AlvaAR
+          ref: ${{ env.ALVAAR_REF }}
+          path: AlvaAR
+
+      - name: Setup Emscripten
+        uses: mymindstorm/setup-emsdk@v14
+        with:
+          version: ${{ env.EMSDK_VERSION }}
+
+      # 函式庫編一次約 30–40 分鐘：用 restore/save 分開，後面 AlvaAR 編譯失敗也會保留快取
+      - name: Restore third-party libraries (OpenCV, Ceres, Eigen, ...)
+        id: libs-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            AlvaAR/src/libs/build
+            AlvaAR/src/libs/opencv/build
+            AlvaAR/src/libs/eigen/build
+          key: alvaar-libs-v1-${{ env.ALVAAR_REF }}-emsdk${{ env.EMSDK_VERSION }}
+
+      - name: Build third-party libraries
+        if: steps.libs-cache.outputs.cache-hit != 'true'
+        working-directory: AlvaAR/src/libs
+        run: |
+          EMROOT="$(dirname "$(which emcc)")"
+          echo "Emscripten at $EMROOT"
+          # build.sh 原本是 macOS 寫法，修成 Linux 可用
+          sed -i "s#^EMSCRIPTEN_DIR=.*#EMSCRIPTEN_DIR=$EMROOT#" build.sh
+          sed -i "s#sed -i '' #sed -i #g" build.sh
+          sed -i 's#^  python #  python3 #' build.sh
+          sed -i 's#-march=native##g' build.sh
+          sed -i 's#emmake make -j install#emmake make -j4 install#g' build.sh
+          bash -e build.sh
+          ls build
+
+      - name: Save third-party libraries
+        if: steps.libs-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            AlvaAR/src/libs/build
+            AlvaAR/src/libs/opencv/build
+            AlvaAR/src/libs/eigen/build
+          key: alvaar-libs-v1-${{ env.ALVAAR_REF }}-emsdk${{ env.EMSDK_VERSION }}
+
+      - name: Apply Web-SLAM changes
+        run: cp -rv alvaar-core/overlay/* AlvaAR/
+
+      - name: Build AlvaAR (WebAssembly)
+        working-directory: AlvaAR/src/slam
+        run: |
+          EMROOT="$(dirname "$(which emcc)")"
+          mkdir -p build && cd build
+          emcmake cmake .. -DCMAKE_TOOLCHAIN_FILE="$EMROOT/cmake/Modules/Platform/Emscripten.cmake" -DCMAKE_BUILD_TYPE=Release
+          emmake make -j4
+          emmake make install
+          ls -la ../../../dist
+          grep -c "findCameraPoseWithSensors" ../../../dist/alva_ar.js
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: alva_ar_webslam
+          path: AlvaAR/dist/alva_ar.js
+          if-no-files-found: error

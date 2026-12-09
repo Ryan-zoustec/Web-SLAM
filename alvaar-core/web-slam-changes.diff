@@ -1,0 +1,509 @@
+diff --git a/src/slam/src/embind.cpp b/src/slam/src/embind.cpp
+index 8b8c2ed..9ecb3f3 100755
+--- a/src/slam/src/embind.cpp
++++ b/src/slam/src/embind.cpp
+@@ -14,6 +14,7 @@ EMSCRIPTEN_BINDINGS(Module)
+         .function("reset", &System::reset)
+         .function("findCameraPoseWithIMU", &System::findCameraPoseWithIMU, allow_raw_pointers())
+         .function("findCameraPose", &System::findCameraPose, allow_raw_pointers())
++        .function("findCameraPoseWithSensors", &System::findCameraPoseWithSensors, allow_raw_pointers())
+         .function("findPlane", &System::findPlane)
+         .function("getFramePoints", &System::getFramePoints);
+ }
+\ No newline at end of file
+diff --git a/src/slam/src/system.cpp b/src/slam/src/system.cpp
+index 13be679..27c573e 100755
+--- a/src/slam/src/system.cpp
++++ b/src/slam/src/system.cpp
+@@ -1,6 +1,10 @@
+ #include "system.hpp"
+ #include <memory>
+ #include <iostream>
++#include <random>
++#include <cmath>
++#include <Eigen/Eigenvalues>
++#include <algorithm>
+ 
+ System::System()
+ {
+@@ -120,6 +124,22 @@ int System::findCameraPose(int imageRGBADataPtr, int posePtr)
+     return status;
+ }
+ 
++int System::findCameraPoseWithSensors(int imageRGBADataPtr, int sensorDataPtr, int posePtr)
++{
++    // [Web-SLAM] sensor layout (double[8]):
++    //   [0] flags (bit0: gyro valid, bit1: up valid)
++    //   [1..4] gyro delta quaternion w, x, y, z (previous -> current camera, OpenCV camera axes)
++    //   [5..7] gravity "up" in the current camera frame (OpenCV camera axes)
++    auto *s = reinterpret_cast<double *>(sensorDataPtr);
++    const int flags = (int) s[0];
++    const Eigen::Quaterniond q(s[1], s[2], s[3], s[4]);
++    const Eigen::Vector3d up(s[5], s[6], s[7]);
++
++    visualFrontend_->setSensorData((flags & 1) != 0, q, (flags & 2) != 0, up);
++
++    return findCameraPose(imageRGBADataPtr, posePtr);
++}
++
+ int System::findPlane(int locationPtr, int numIterations)
+ {
+     cv::Mat mat = processPlane(mapManager_->getCurrentFrameMapPoints(), currFrame_->getTwc(), numIterations);
+@@ -176,167 +196,146 @@ int System::processCameraPose(cv::Mat &image, double timestamp)
+ 
+ cv::Mat System::processPlane(std::vector<Eigen::Vector3d> mapPoints, Sophus::SE3d Twc, int numIterations)
+ {
++    // [Web-SLAM] Rewritten plane detection.
++    //  - Original "horizontal" test used the un-normalized SVD normal (always passed for planes far
++    //    from the origin) and only accepted planes facing the initial camera direction.
++    //    Now: with gravity from the phone, accept planes within 12 deg of horizontal; otherwise any plane.
++    //  - Original point-to-plane distance divided by |(a,b,c,d)| instead of |(a,b,c)|.
++    //  - Original camera center used -R^T t, but Twc's translation already is the camera center.
++    //  - Output rotation: column 0 = plane normal (pointing to the camera side), columns 1/2 = in-plane axes.
+     const long numMapPoints = mapPoints.size();
+ 
+     if (numMapPoints < 32)
+     {
+-        if (state_->debug_)
+-        {
+-            std::cout << "- [System]: FindPlane - Too few points to detect plane: " << numMapPoints << std::endl;
+-        }
+-
+         return cv::Mat();
+     }
+ 
+-    std::vector<cv::Mat> points(numMapPoints);
+-    std::vector<int> indices(numMapPoints);
+-    std::vector<float> distances(numMapPoints, 0.0f);
+-    float bestDist = 1e10;
++    const bool hasUp = visualFrontend_->hasUpWorld();
++    const Eigen::Vector3d upW = hasUp ? visualFrontend_->upWorld() : Eigen::Vector3d::Zero();
++    const double cosMaxTilt = std::cos(12.0 * 3.14159265358979323846 / 180.0);
+ 
+-    for (int i = 0; i < numMapPoints; i++)
+-    {
+-        cv::Mat pointWorldPos(1, 3, CV_32F);
+-        cv::eigen2cv(mapPoints[i], pointWorldPos);
+-        points[i] = pointWorldPos;
+-        indices[i] = i;
+-    }
++    std::mt19937 rng{std::random_device{}()};
++    std::uniform_int_distribution<long> pick(0, numMapPoints - 1);
+ 
+-    //RANSAC to find inliers
+-    std::vector<float> dists(numMapPoints, 0);
+-    std::vector<int> indicesPicked(3);
+-    for (int n = 0; n < numIterations; n++)
+-    {
+-        // Pick 3 random points
+-        std::sample(indices.begin(), indices.end(), indicesPicked.begin(), 3, std::mt19937{std::random_device{}()});
++    const long k = std::min<long>(numMapPoints - 1, std::max<long>((long) (0.2 * numMapPoints), 20));
++    std::vector<double> dists(numMapPoints, 0.0);
++
++    double bestScore = 1e30;
++    Eigen::Vector3d bestN = Eigen::Vector3d::Zero();
++    double bestD = 0.0;
+ 
+-        cv::Mat u, w, vt;
+-        cv::Mat A(3, 4, CV_32F);
+-        A.col(3) = cv::Mat::ones(3, 1, CV_32F);
++    for (int it = 0; it < numIterations; it++)
++    {
++        const long i0 = pick(rng);
++        const long i1 = pick(rng);
++        const long i2 = pick(rng);
+ 
+-        for (int i = 0; i < 3; i++)
++        if (i0 == i1 || i0 == i2 || i1 == i2)
+         {
+-            A.row(i).colRange(0, 3) = points[indicesPicked[i]].t();
++            continue;
+         }
+ 
+-        cv::SVDecomp(A, w, u, vt, cv::SVD::MODIFY_A | cv::SVD::FULL_UV);
++        Eigen::Vector3d n = (mapPoints[i1] - mapPoints[i0]).cross(mapPoints[i2] - mapPoints[i0]);
+ 
+-        const float a = vt.at<float>(3, 0);
+-        const float b = vt.at<float>(3, 1);
+-        const float c = vt.at<float>(3, 2);
+-        const float d = vt.at<float>(3, 3);
+-
+-        // Check if the plane is horizontal. Consider plane horizontal if angle between plane normal and z-axis is less than 5 deg
+-        const float angleThreshold = 5.0f * CV_PI / 180.0f;
+-        const cv::Vec3f normal(a, b, c);
+-        const cv::Vec3f zAxis(0.0f, 0.0f, 1.0f);
+-        if (cv::norm(normal.cross(zAxis)) > sin(angleThreshold))
++        if (n.norm() < 1e-12)
+         {
+             continue;
+         }
+ 
+-        const float f = 1.0f / std::sqrt(a * a + b * b + c * c + d * d);
++        n.normalize();
+ 
+-        for (int i = 0; i < numMapPoints; i++)
++        if (hasUp && std::abs(n.dot(upW)) < cosMaxTilt)
+         {
+-            dists[i] = std::fabs(points[i].at<float>(0) * a + points[i].at<float>(1) * b + points[i].at<float>(2) * c + d) * f;
++            continue; // not horizontal
+         }
+ 
+-        std::nth_element(dists.begin(), dists.begin() + std::max((int) (0.2 * numMapPoints), 20), dists.end());
+-
+-        const float medianDist = dists[std::max((int) (0.2 * numMapPoints), 20)];
++        const double d = -n.dot(mapPoints[i0]);
+ 
+-        if (medianDist < bestDist)
++        for (long i = 0; i < numMapPoints; i++)
+         {
+-            bestDist = medianDist;
+-            distances = dists;
++            dists[i] = std::abs(n.dot(mapPoints[i]) + d);
+         }
+-    }
+ 
+-    // Compute threshold inlier/outlier
+-    const float threshold = 1.4f * bestDist;
+-    std::vector<cv::Mat> pointsInliers;
++        std::vector<double> tmp = dists;
++        std::nth_element(tmp.begin(), tmp.begin() + k, tmp.end());
+ 
+-    for (int i = 0; i < numMapPoints; i++)
+-    {
+-        if (distances[i] < threshold)
++        if (tmp[k] < bestScore)
+         {
+-            pointsInliers.push_back(points[i]);
++            bestScore = tmp[k];
++            bestN = n;
++            bestD = d;
+         }
+     }
+ 
+-    const long numInliers = pointsInliers.size();
++    if (bestN.norm() < 0.5)
++    {
++        return cv::Mat();
++    }
++
++    // Inliers of the best hypothesis
++    const double threshold = std::max(1.4 * bestScore, 1e-9);
++    std::vector<Eigen::Vector3d> inliers;
++    inliers.reserve(numMapPoints);
+ 
+-    if (numInliers < 32)
++    for (long i = 0; i < numMapPoints; i++)
+     {
+-        if (state_->debug_)
++        if (std::abs(bestN.dot(mapPoints[i]) + bestD) < threshold)
+         {
+-            std::cout << "- [System]: FindPlane - Too few inliers to detect plane: " << numInliers << std::endl;
++            inliers.push_back(mapPoints[i]);
+         }
++    }
+ 
++    if (inliers.size() < 32)
++    {
+         return cv::Mat();
+     }
+ 
+-    // Recompute plane with all points inliers
+-    cv::Mat planeCoefficientsMatrix = cv::Mat(numInliers, 4, CV_32F);
+-    planeCoefficientsMatrix.col(3) = cv::Mat::ones(numInliers, 1, CV_32F);
++    // Refine with PCA: normal = eigenvector of the smallest eigenvalue of the covariance
++    Eigen::Vector3d centroid = Eigen::Vector3d::Zero();
+ 
+-    cv::Mat inliersOrigin = cv::Mat::zeros(3, 1, CV_32F);
+-
+-    for (int i = 0; i < numInliers; i++)
++    for (const auto &p: inliers)
+     {
+-        cv::Mat worldPoint = pointsInliers[i];
+-        inliersOrigin += worldPoint;
+-        planeCoefficientsMatrix.row(i).colRange(0, 3) = worldPoint.t();
++        centroid += p;
+     }
+ 
+-    planeCoefficientsMatrix.resize(numInliers);
+-
+-    cv::Mat u, w, vt;
+-    cv::SVDecomp(planeCoefficientsMatrix, w, u, vt, cv::SVD::MODIFY_A | cv::SVD::FULL_UV);
++    centroid /= (double) inliers.size();
+ 
+-    float a = vt.at<float>(3, 0);
+-    float b = vt.at<float>(3, 1);
+-    float c = vt.at<float>(3, 2);
++    Eigen::Matrix3d cov = Eigen::Matrix3d::Zero();
+ 
+-    inliersOrigin = inliersOrigin * (1.0f / numInliers);
+-    const float f = 1.0f / sqrt(a * a + b * b + c * c);
++    for (const auto &p: inliers)
++    {
++        const Eigen::Vector3d q = p - centroid;
++        cov += q * q.transpose();
++    }
+ 
+-    // Convert cam pos from Eigen to CV Mat format
+-    cv::Mat camPose(4, 4, CV_32F);
+-    Utils::toPoseMat(Twc, camPose);
++    Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig(cov);
++    Eigen::Vector3d n = eig.eigenvectors().col(0).normalized();
+ 
+-    // Computes the camera center in world coordinates
+-    cv::Mat Oc = -camPose.colRange(0, 3).rowRange(0, 3).t() * camPose.rowRange(0, 3).col(3);
+-    cv::Mat mXC = Oc - inliersOrigin; //compute vector from the origin of the plane to the camera center
++    if (hasUp && std::abs(n.dot(upW)) < cosMaxTilt)
++    {
++        n = bestN; // refinement drifted away from horizontal, keep the RANSAC normal
++    }
+ 
+-    if ((mXC.at<float>(0) * a + mXC.at<float>(1) * b + mXC.at<float>(2) * c) > 0)
++    // Normal points to the camera side (camera center is Twc's translation)
++    if (n.dot(Twc.translation() - centroid) < 0)
+     {
+-        a = -a;
+-        b = -b;
+-        c = -c;
++        n = -n;
+     }
+ 
+-    const float nx = a * f;
+-    const float ny = b * f;
+-    const float nz = c * f;
+-
+-    cv::Mat normal = (cv::Mat_<float>(3, 1) << nx, ny, nz);
+-    cv::Mat up = (cv::Mat_<float>(3, 1) << 1.0f, 0.0f, 0.0f);
+-    cv::Mat v = up.cross(normal);
+-    const float sa = cv::norm(v);
+-    const float ca = up.dot(normal);
+-    const float ang = atan2(sa, ca);
+-
+-    // Convert rotation vectors to rotation matrix
+-    cv::Mat R1;
+-    cv::Mat R2;
+-    cv::Rodrigues((v * ang / sa), R1);
+-    cv::Rodrigues(up, R2);
+-
+-    cv::Mat planePose;
+-    planePose = cv::Mat::eye(4, 4, CV_32F);
+-    planePose.rowRange(0, 3).colRange(0, 3) = R1 * R2;      // rotation
+-    inliersOrigin.copyTo(planePose.col(3).rowRange(0, 3));  // translation
++    // Orthonormal basis [n, e1, e2]
++    Eigen::Vector3d ref = std::abs(n.x()) < 0.9 ? Eigen::Vector3d::UnitX() : Eigen::Vector3d::UnitY();
++    Eigen::Vector3d e1 = (ref - ref.dot(n) * n).normalized();
++    Eigen::Vector3d e2 = n.cross(e1);
++
++    cv::Mat planePose = cv::Mat::eye(4, 4, CV_32F);
++
++    for (int r = 0; r < 3; r++)
++    {
++        planePose.at<float>(r, 0) = (float) n(r);
++        planePose.at<float>(r, 1) = (float) e1(r);
++        planePose.at<float>(r, 2) = (float) e2(r);
++        planePose.at<float>(r, 3) = (float) centroid(r);
++    }
+ 
+     return planePose;
+ }
+diff --git a/src/slam/src/system.hpp b/src/slam/src/system.hpp
+index 8d4a929..f60c9a8 100755
+--- a/src/slam/src/system.hpp
++++ b/src/slam/src/system.hpp
+@@ -33,6 +33,9 @@ public:
+ 
+     int findCameraPose(int imageRGBADataPtr, int posePtr);
+ 
++    // [Web-SLAM] same as findCameraPose, with phone gyro / gravity data for this frame
++    int findCameraPoseWithSensors(int imageRGBADataPtr, int sensorDataPtr, int posePtr);
++
+     int findPlane(int locationPtr, int numIterations);
+ 
+     int getFramePoints(int pointsPtr);
+diff --git a/src/slam/src/visual_frontend.cpp b/src/slam/src/visual_frontend.cpp
+index 1b714d2..154beaf 100755
+--- a/src/slam/src/visual_frontend.cpp
++++ b/src/slam/src/visual_frontend.cpp
+@@ -46,7 +46,21 @@ bool VisualFrontend::process(cv::Mat &image, double timestamp)
+ 
+     // Apply motion model to predict current frame pose
+     Sophus::SE3d Twc = currFrame_->getTwc();
++    const Sophus::SE3d TwcPrev = Twc;
+     motionModel_.applyMotionModel(Twc, timestamp);
++
++    // [Web-SLAM] Gyro-aided prediction: the constant-velocity model breaks on fast or sudden
++    // rotations, which is the most common cause of tracking loss on a handheld phone.
++    // Use the measured gyro rotation for the rotational part; keep the motion model translation.
++    hasGyroPrediction_ = false;
++    if (gyroValid_)
++    {
++        const Sophus::SO3d Rpred = TwcPrev.so3() * Sophus::SO3d(gyroDelta_.normalized());
++        Twc = Sophus::SE3d(Rpred, Twc.translation());
++        gyroPredTwc_ = Twc;
++        hasGyroPrediction_ = true;
++    }
++
+     currFrame_->setTwc(Twc);
+ 
+     kltTrackingFromMotionPrior();
+@@ -76,6 +90,18 @@ bool VisualFrontend::process(cv::Mat &image, double timestamp)
+     {
+         bool success = computePose();
+ 
++        // [Web-SLAM] Gyro consistency check: reject a visual pose whose rotation disagrees with
++        // the gyro prediction by more than ~20 degrees (usually a wrong P3P/PnP solution).
++        if (success && hasGyroPrediction_)
++        {
++            const double dAngle = (gyroPredTwc_.so3().inverse() * currFrame_->getTwc().so3()).log().norm();
++
++            if (dAngle > 0.35)
++            {
++                success = false;
++            }
++        }
++
+         if (!success)
+         {
+             if (state_->debug_)
+@@ -85,12 +111,51 @@ bool VisualFrontend::process(cv::Mat &image, double timestamp)
+ 
+             poseFailedCounter_++;
+ 
+-            if (poseFailedCounter_ > 3)
++            // [Web-SLAM] Coast on the gyro prediction instead of keeping a bad pose, so the next
++            // keyframe can re-associate local map points (matchingToLocalMap) and recover.
++            // Translation is frozen while coasting (the last velocity would only add drift).
++            if (hasGyroPrediction_)
++            {
++                coastTwc_ = Sophus::SE3d(gyroPredTwc_.so3(), poseFailedCounter_ == 1 ? lastGoodTwc_.translation() : coastTwc_.translation());
++                currFrame_->setTwc(coastTwc_);
++            }
++
++            // [Web-SLAM] With gyro, keep trying to re-associate the map for ~1 s (30 frames)
++            // before giving up and rebuilding the map. Without gyro keep the original limit.
++            const int maxFailures = gyroValid_ ? 30 : 3;
++
++            if (poseFailedCounter_ > maxFailures)
+             {
+                 state_->slamResetRequested_ = true;
+                 return false;
+             }
+         }
++        else
++        {
++            // [Web-SLAM] Count consecutive failures only. The original counter was never cleared,
++            // so any 4 failed frames during the whole session forced a full map reset.
++            poseFailedCounter_ = 0;
++            lastGoodTwc_ = currFrame_->getTwc();
++
++            // Accumulate gravity in world coordinates (used by plane detection)
++            if (upValid_)
++            {
++                const Eigen::Vector3d upW = currFrame_->getTwc().so3() * upCam_;
++
++                if (upWorldCount_ < 200)
++                {
++                    upWorldCount_++;
++                }
++
++                upWorld_ += (upW - upWorld_) / (double) upWorldCount_;
++            }
++        }
++
++        if (!success && hasGyroPrediction_)
++        {
++            // [Web-SLAM] While coasting, do not learn a velocity from the coasted pose
++            motionModel_.reset();
++        }
+ 
+         motionModel_.updateMotionModel(currFrame_->Twc_, timestamp);
+ 
+@@ -715,8 +780,20 @@ void VisualFrontend::resetFrame()
+     currFrame_->numOccupiedCells_ = 0;
+ }
+ 
++void VisualFrontend::setSensorData(bool gyroValid, const Eigen::Quaterniond &gyroDelta, bool upValid, const Eigen::Vector3d &upCam)
++{
++    gyroValid_ = gyroValid;
++    gyroDelta_ = gyroDelta;
++    upValid_ = upValid && upCam.norm() > 0.5;
++    upCam_ = upValid_ ? upCam.normalized() : Eigen::Vector3d::Zero();
++}
++
+ void VisualFrontend::reset()
+ {
++    hasGyroPrediction_ = false;
++    upWorld_.setZero();
++    upWorldCount_ = 0;
++
+     currImage_.release();
+     prevImage_.release();
+ 
+diff --git a/src/slam/src/visual_frontend.hpp b/src/slam/src/visual_frontend.hpp
+index 2103066..92bc37c 100755
+--- a/src/slam/src/visual_frontend.hpp
++++ b/src/slam/src/visual_frontend.hpp
+@@ -82,6 +82,16 @@ public:
+ 
+     void reset();
+ 
++    // [Web-SLAM] Phone sensor data for the next frame (set by System before track()).
++    // gyroDelta: camera rotation from the previous frame to this frame, expressed in the previous
++    //            camera frame (OpenCV camera axes: x right, y down, z forward).
++    // upCam:     gravity "up" direction in the current camera frame (sign may be unreliable on iOS).
++    void setSensorData(bool gyroValid, const Eigen::Quaterniond &gyroDelta, bool upValid, const Eigen::Vector3d &upCam);
++
++    bool hasUpWorld() const { return upWorldCount_ > 0; }
++
++    Eigen::Vector3d upWorld() const { return upWorld_.normalized(); }
++
+ private:
+     bool process(cv::Mat &image, double timestamp);
+ 
+@@ -117,4 +127,16 @@ private:
+ 
+     bool p3pReq_ = false;
+     int poseFailedCounter_ = 0;
++
++    // [Web-SLAM] sensor fusion state
++    bool gyroValid_ = false;
++    Eigen::Quaterniond gyroDelta_ = Eigen::Quaterniond::Identity();
++    bool hasGyroPrediction_ = false;
++    Sophus::SE3d gyroPredTwc_;
++    Sophus::SE3d lastGoodTwc_;
++    Sophus::SE3d coastTwc_;
++    bool upValid_ = false;
++    Eigen::Vector3d upCam_ = Eigen::Vector3d::Zero();
++    Eigen::Vector3d upWorld_ = Eigen::Vector3d::Zero();
++    int upWorldCount_ = 0;
+ };
+diff --git a/src/system.js b/src/system.js
+index 585ae9b..50b1be0 100644
+--- a/src/system.js
++++ b/src/system.js
+@@ -64,6 +64,7 @@ class AlvaAR
+         this.memObj = new SharedMemory( wasm.module, wasm.module.HEAPF32, 16 );
+         this.memPts = new SharedMemory( wasm.module, wasm.module.HEAPU32, 4096 );
+         this.memIMU = new SharedMemory( wasm.module, wasm.module.HEAPF64, 256 );
++        this.memSensor = new SharedMemory( wasm.module, wasm.module.HEAPF64, 8 ); // [Web-SLAM]
+         this.memImg = new SharedMemory( wasm.module, wasm.module.HEAPU8, width * height * 4 );
+ 
+         this.system = new wasm.module.System();
+@@ -170,6 +171,18 @@ class AlvaAR
+         return null;
+     }
+ 
++    // [Web-SLAM] sensors = [flags, qw, qx, qy, qz, upx, upy, upz] (see System::findCameraPoseWithSensors)
++    // Returns { status, pose } where status: 1 tracking, 2 reset, 3 initializing.
++    findCameraPoseWithSensors( frame, sensors )
++    {
++        this.memImg.write( frame.data );
++        this.memSensor.write( sensors );
++
++        const status = this.system.findCameraPoseWithSensors( this.memImg.heap.byteOffset, this.memSensor.heap.byteOffset, this.memCam.ptr );
++
++        return { status, pose: status === 1 ? this.memCam.read( 16 ) : null };
++    }
++
+     findCameraPose( frame )
+     {
+         this.memImg.write( frame.data );

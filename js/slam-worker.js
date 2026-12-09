@@ -1,11 +1,29 @@
 // 定位模組（GPL-3.0 的 AlvaAR 只在這個 Worker 裡載入）。
-// 與主程式只交換簡單資料：影像（像素或 ImageBitmap）進來，4x4 姿態矩陣、平面矩陣、特徵點出去。
-import { AlvaAR } from '../vendor/alvaar/alva_ar.js';
+// 與主程式只交換簡單資料：影像（像素或 ImageBitmap）＋手機感測器進來，4x4 姿態矩陣、平面矩陣、特徵點出去。
+//
+// 核心有兩版：
+//   sensors：本專案修改過的 AlvaAR（alvaar-core/），追蹤時用陀螺儀預測旋轉、追丟時靠陀螺儀撐住、平面偵測修正
+//   legacy ：原版 AlvaAR（vendor/alvaar/），只用影像
+// 預設先載入 sensors 版，沒有（還沒編譯好）或載入失敗就用 legacy。
 
 let alva = null;
+let core = 'legacy';
 let width = 0;
 let height = 0;
 let octx = null; // 把 ImageBitmap 轉成像素用的 OffscreenCanvas
+
+async function loadCore(prefer) {
+  if (prefer !== 'legacy') {
+    try {
+      const mod = await import('../vendor/alvaar-sensors/alva_ar.js');
+      return { AlvaAR: mod.AlvaAR, core: 'sensors' };
+    } catch {
+      /* 還沒有修改版核心，用原版 */
+    }
+  }
+  const mod = await import('../vendor/alvaar/alva_ar.js');
+  return { AlvaAR: mod.AlvaAR, core: 'legacy' };
+}
 
 self.onmessage = async (e) => {
   const m = e.data;
@@ -14,9 +32,12 @@ self.onmessage = async (e) => {
     try {
       width = m.width;
       height = m.height;
-      alva = await AlvaAR.Initialize(m.width, m.height, m.fov);
+      const loaded = await loadCore(m.core);
+      core = loaded.core;
+      alva = await loaded.AlvaAR.Initialize(m.width, m.height, m.fov);
+      if (core === 'sensors' && typeof alva.findCameraPoseWithSensors !== 'function') core = 'legacy';
       const { fx, fy, cx, cy } = alva.intrinsics;
-      self.postMessage({ type: 'ready', intrinsics: { fx, fy, cx, cy } });
+      self.postMessage({ type: 'ready', intrinsics: { fx, fy, cx, cy }, core });
     } catch (err) {
       self.postMessage({ type: 'error', message: String((err && err.message) || err) });
     }
@@ -28,6 +49,7 @@ self.onmessage = async (e) => {
   if (m.type === 'frame') {
     const t0 = performance.now();
 
+    let pixels;
     if (m.bitmap) {
       if (!octx) {
         if (typeof OffscreenCanvas === 'undefined') {
@@ -39,24 +61,29 @@ self.onmessage = async (e) => {
       }
       octx.drawImage(m.bitmap, 0, 0, width, height); // 指定尺寸：瀏覽器沒照 resizeWidth 縮時也正確
       m.bitmap.close();
-      alva.memImg.write(octx.getImageData(0, 0, width, height).data);
+      pixels = octx.getImageData(0, 0, width, height);
     } else {
-      alva.memImg.write(new Uint8ClampedArray(m.buffer));
+      pixels = { data: new Uint8ClampedArray(m.buffer) };
     }
 
     // 1 = 追蹤中、2 = 追蹤重設（地圖座標系已改變）、3 = 還在初始化
-    const status = alva.system.findCameraPose(alva.memImg.heap.byteOffset, alva.memCam.ptr);
-
+    let status;
     let pose = null;
+    if (core === 'sensors' && m.sensors) {
+      const r = alva.findCameraPoseWithSensors(pixels, m.sensors);
+      status = r.status;
+      if (r.pose) pose = Array.from(r.pose);
+    } else {
+      alva.memImg.write(pixels.data);
+      status = alva.system.findCameraPose(alva.memImg.heap.byteOffset, alva.memCam.ptr);
+      if (status === 1) pose = Array.from(alva.memCam.read(16));
+    }
+
     let plane = null;
     let points = null;
-
-    if (status === 1) {
-      pose = Array.from(alva.memCam.read(16));
-      if (m.findPlane) {
-        const p = alva.findPlane(m.iterations || 150);
-        plane = p ? Array.from(p) : null;
-      }
+    if (status === 1 && m.findPlane) {
+      const p = alva.findPlane(m.iterations || 150);
+      plane = p ? Array.from(p) : null;
     }
     if (status !== 1 || m.wantPoints) {
       points = alva.getFramePoints();

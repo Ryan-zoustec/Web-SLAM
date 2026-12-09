@@ -74,6 +74,9 @@ async function main() {
           maxSize: Number(params.get('size')) || 640,
           sync: params.has('sync'),
           recalibrate: params.has('calibrate'),
+          bitmap: params.has('bitmap'), // 強制開快速取像（測 Safari 用）
+          legacy: params.has('legacy'), // 用原版 AlvaAR 核心（比較用）
+          noBitmap: params.has('nobitmap'), // 強制關快速取像
           scanDeg,
         });
         $('sync-btn').textContent = params.has('sync') ? '同步畫面' : '即時畫面';
