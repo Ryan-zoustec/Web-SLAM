@@ -19,9 +19,9 @@ static inline v128_t web_slam_i8x16_mul(v128_t a, v128_t b)
 }
 #endif
 """
-anchor = "#include <wasm_simd128.h>"
-assert anchor in s, "wasm_simd128.h include not found"
-s = s.replace(anchor, anchor + "\n" + helper, 1)
+anchor = '#include "opencv2/core/saturate.hpp"'
+assert anchor in s, "saturate.hpp include not found"
+s = s.replace(anchor, anchor + "\n#include <wasm_simd128.h>\n" + helper, 1)
 s = s.replace("wasm_i8x16_mul", "web_slam_i8x16_mul").replace("static inline v128_t web_slam_web_slam_i8x16_mul", "static inline v128_t web_slam_i8x16_mul")
 p.write_text(s, encoding="utf-8")
 print("patched", p)
