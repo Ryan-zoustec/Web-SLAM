@@ -100,8 +100,8 @@ export function runRotationCalibration({ video, sensors, ui, minSamples = 20, ti
     ui.scan.show();
     ui.scan.setButton('略過');
     ui.scan.onDone = () => finish(false);
-    ui.setStatus('校正鏡頭視角：站在原地，慢慢左右轉動手機');
-    ui.scan.set(0, `原地慢慢左右轉動手機（0／${minSamples}）`, true);
+    ui.setStatus('校正鏡頭視角：對著遠處，以手機本身為軸轉動（轉手腕，不要轉身體）');
+    ui.scan.set(0, `對著遠處轉手腕，慢慢左右轉（0／${minSamples}）`, true);
 
     const timer = setInterval(() => {
       if (done || video.readyState < 2 || !sensors.qReady) return;
@@ -128,7 +128,7 @@ export function runRotationCalibration({ video, sensors, ui, minSamples = 20, ti
         }
       }
       key = { prof, q }; // 下一段從這張開始
-      ui.scan.set(Math.min(1, fs.length / minSamples), `原地慢慢左右轉動手機（${fs.length}／${minSamples}）`, true);
+      ui.scan.set(Math.min(1, fs.length / minSamples), `對著遠處轉手腕，慢慢左右轉（${fs.length}／${minSamples}）`, true);
       if (fs.length >= minSamples) finish(true);
       else if (performance.now() - t0 > timeoutMs) finish(true);
     }, 50);

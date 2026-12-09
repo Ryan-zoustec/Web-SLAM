@@ -126,11 +126,14 @@ export async function startSlam(ui, opts = {}) {
   //   沒有任何記錄、又有陀螺儀時，先做一次「原地轉動校正」（可略過）
   // 測試影片：ARCore 錄製的實測焦距（?fnorm=，焦距 ÷ 影像長邊）
   let focalInfo = opts.fnorm ? { fNorm: opts.fnorm, source: 'xr', sessions: 1 } : opts.fov ? null : loadFocal();
-  if (!opts.fov && !opts.videoUrl && (!focalInfo || opts.recalibrate)) {
+  // 原地轉動校正只在 ?calibrate 時做（不再自動）：轉身時手機會位移，近物多移動，算出來的視角偏窄。
+  // 結果和機型預設差超過 15% 就不採用（機型預設實測已相當接近）
+  if (!opts.fov && !opts.videoUrl && opts.recalibrate) {
     await waitFor(() => sensors.qReady, 1500);
     if (sensors.qReady) {
       const r = await runRotationCalibration({ video, sensors, ui });
-      if (r) focalInfo = saveFocal(r.fNorm, 'rotation');
+      const ref = await presetFocal();
+      if (r && (!ref || Math.abs(Math.log(r.fNorm / ref.fNorm)) < Math.log(1.15))) focalInfo = saveFocal(r.fNorm, 'rotation');
       ui.scan.hide();
     }
   }

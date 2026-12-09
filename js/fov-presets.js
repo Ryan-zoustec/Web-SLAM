@@ -7,14 +7,16 @@
 // 焦距一律存成「焦距 ÷ 影像長邊」（fLong，與解析度、裁切無關）。
 // 35 mm 等效焦距換算：4:3 感光元件長邊等效 34.6 mm → fLong = 等效焦距 / 34.6。
 
-const STORE_KEY = 'webslam.focal.v1';
+// v2：v1 裡大多是「原地轉動校正」的值，實測會把轉身時手機的位移當成轉動，視角偏窄（iPad 校成 0.94，實際約 0.70），全部捨棄
+const STORE_KEY = 'webslam.focal.v2';
 const EQUIV_LONG_MM = 34.6;
 const mm = (equivMM) => equivMM / EQUIV_LONG_MM;
 
 export const deviceKey = () => `${screen.width}x${screen.height}@${window.devicePixelRatio}|${navigator.userAgent}`;
 
 // 來源可信度：高可信度的值不會被低可信度的覆蓋
-const RANK = { preset: 0, slam: 1, rotation: 2, xr: 3 };
+// 原地轉動校正會被手機位移污染，可信度排在掃描自我校正（SLAM 旋轉 vs 陀螺儀，已扣除平移）之下
+const RANK = { preset: 0, rotation: 1, slam: 2, xr: 3 };
 const LABEL = { preset: '機型預設', slam: '掃描自我校正', rotation: '原地轉動校正', xr: 'ARCore 實測' };
 
 // 手機主鏡頭的合理範圍：焦距 ÷ 影像長邊 0.6–1.0（長邊視角約 53°–80°）。
