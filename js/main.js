@@ -2,7 +2,7 @@
 //   有 WebXR immersive-ar（Android Chrome、Quest）→ 裝置原生追蹤
 //   沒有（iPhone Safari、桌機）→ 相機 SLAM（AlvaAR，在 Worker 裡執行）
 // 網址參數：?slam 強制相機 SLAM；?fov=50 手動指定視角；?scan=360 掃描目標角度；
-//           ?sync 啟動即用同步畫面；?video=URL 用影片代替相機測試
+//           ?sync 啟動即用同步畫面；?calibrate 重新做原地轉動校正；?video=URL 用影片代替相機測試
 import { isXRSupported, startXR } from './xr-mode.js';
 import { requestSensorPermission, startSensors } from './sensors.js';
 
@@ -26,6 +26,7 @@ const ui = {
     onDone: null,
     show: () => ($('scan').hidden = false),
     hide: () => ($('scan').hidden = true),
+    setButton: (label) => ($('scan-done').textContent = label),
     set(progress, text, canFinish) {
       $('scan-fill').style.width = `${Math.round(Math.min(1, progress) * 100)}%`;
       $('scan-text').textContent = text;
@@ -72,6 +73,7 @@ async function main() {
           videoUrl: params.get('video') || null,
           maxSize: Number(params.get('size')) || 640,
           sync: params.has('sync'),
+          recalibrate: params.has('calibrate'),
           scanDeg,
         });
         $('sync-btn').textContent = params.has('sync') ? '同步畫面' : '即時畫面';

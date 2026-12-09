@@ -4,7 +4,11 @@
 import * as THREE from 'three';
 import { createModel, addSceneLights } from './model.js';
 import { sensors, relativeRotation } from './sensors.js';
-import { ScanCoverage, PlaneFusion, FocalCalibrator, alvaFocal, alvaFovForFocal } from './scan.js';
+import { ScanCoverage, PlaneFusion, FocalCalibrator, alvaFovForFocal } from './scan.js';
+import { CoverageTiles } from './coverage-tiles.js';
+import { PosePredictor } from './pose-filter.js';
+import { loadFocal, saveFocal, presetFocal, describeFocal } from './fov-presets.js';
+import { runRotationCalibration } from './fov-calibration.js';
 
 const STATUS_TRACKING = 1;
 const STATUS_RESET = 2;
@@ -29,6 +33,13 @@ function coverCrop(srcW, srcH, dstAspect) {
   const sh = srcW / dstAspect;
   return { sx: 0, sy: (srcH - sh) / 2, sw: srcW, sh };
 }
+
+const waitFor = (cond, ms) =>
+  new Promise((resolve) => {
+    const t0 = performance.now();
+    const tick = () => (cond() || performance.now() - t0 > ms ? resolve() : setTimeout(tick, 50));
+    tick();
+  });
 
 async function openVideo(opts) {
   const video = document.createElement('video');
@@ -57,33 +68,6 @@ async function openVideo(opts) {
   return video;
 }
 
-// ---- 每支手機記住校正後的焦距（以影像高度為單位，換解析度、換視窗大小都適用）----
-const STORE_KEY = 'webslam.focal.v1';
-const deviceKey = () => `${screen.width}x${screen.height}@${window.devicePixelRatio}|${navigator.userAgent}`;
-function loadFocal() {
-  try {
-    return JSON.parse(localStorage.getItem(STORE_KEY) || '{}')[deviceKey()] || null;
-  } catch {
-    return null;
-  }
-}
-function saveFocal(fNorm) {
-  try {
-    const all = JSON.parse(localStorage.getItem(STORE_KEY) || '{}');
-    const old = all[deviceKey()];
-    let v = fNorm;
-    if (old) {
-      // 每次只往新值走一半、且單次最多變 15%：多用幾次會逐漸收斂，不會被一次失準的校正帶偏
-      v = THREE.MathUtils.clamp(old.fNorm * 0.5 + fNorm * 0.5, old.fNorm * 0.85, old.fNorm * 1.15);
-    }
-    all[deviceKey()] = { fNorm: v, sessions: (old?.sessions || 0) + 1, updated: Date.now() };
-    localStorage.setItem(STORE_KEY, JSON.stringify(all));
-    return all[deviceKey()];
-  } catch {
-    return null;
-  }
-}
-
 export async function startSlam(ui, opts = {}) {
   ui.setStatus('開啟相機中…');
   const video = await openVideo(opts);
@@ -95,9 +79,10 @@ export async function startSlam(ui, opts = {}) {
   const pw = Math.round(cw * procScale);
   const ph = Math.round(ch * procScale);
   const crop = coverCrop(video.videoWidth, video.videoHeight, cw / ch);
-  // 焦距（處理影像像素）↔ 正規化焦距（影像高度單位）
-  const toNorm = (f) => (f * crop.sh) / (ph * video.videoHeight);
-  const fromNorm = (n) => (n * ph * video.videoHeight) / crop.sh;
+  // 焦距（處理影像像素）↔ 正規化焦距（焦距 ÷ 影像長邊，與解析度、裁切無關）
+  const longPx = Math.max(video.videoWidth, video.videoHeight);
+  const toNorm = (f) => (f * crop.sh) / (ph * longPx);
+  const fromNorm = (n) => (n * longPx * ph) / crop.sh;
 
   const procCanvas = document.createElement('canvas');
   procCanvas.width = pw;
@@ -129,11 +114,30 @@ export async function startSlam(ui, opts = {}) {
   applySyncMode();
   let latency = 0; // 從取得畫面到拿到結果的時間
 
-  // ---- 決定起始視角：網址指定 > 這支手機上次校正的結果 > 預設 45° ----
-  const stored = loadFocal();
-  let fovParam = opts.fov || (stored ? alvaFovForFocal(pw, ph, fromNorm(stored.fNorm)) : 45);
-  const canCalibrate = !opts.fov && !opts.videoUrl;
-  let calibInfo = opts.fov ? '視角手動指定' : stored ? `視角已校正 ${stored.sessions} 次` : '視角未校正';
+  // ---- 決定起始視角（三層來源）----
+  //   網址 ?fov= 手動指定 > 這支手機記錄的值（ARCore 實測／原地轉動校正／掃描自我校正）> 機型預設 > 45°
+  //   沒有任何記錄、又有陀螺儀時，先做一次「原地轉動校正」（可略過）
+  let focalInfo = opts.fov ? null : loadFocal();
+  if (!opts.fov && !opts.videoUrl && (!focalInfo || opts.recalibrate)) {
+    await waitFor(() => sensors.qReady, 1500);
+    if (sensors.qReady) {
+      const r = await runRotationCalibration({ video, sensors, ui });
+      if (r) focalInfo = saveFocal(r.fNorm, 'rotation');
+      ui.scan.hide();
+    }
+  }
+  const preset = opts.fov || focalInfo ? null : await presetFocal();
+  const fNormStart = focalInfo?.fNorm ?? preset?.fNorm ?? null;
+  let fovParam = opts.fov || (fNormStart ? alvaFovForFocal(pw, ph, fromNorm(fNormStart)) : 45);
+  // 掃描時用「SLAM 轉動 vs 陀螺儀」微調；ARCore 實測過的值已經很準，就不再微調
+  const canCalibrate = !opts.fov && !opts.videoUrl && focalInfo?.source !== 'xr';
+  let calibInfo = opts.fov
+    ? '視角手動指定'
+    : focalInfo
+      ? describeFocal(focalInfo)
+      : preset
+        ? `視角：機型預設（${preset.name}）`
+        : '視角未校正';
 
   // ---- Three.js ----
   const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
@@ -144,8 +148,12 @@ export async function startSlam(ui, opts = {}) {
   ui.stage.appendChild(renderer.domElement);
 
   const scene = new THREE.Scene();
+  // camera：畫面上用的相機（陀螺儀預測、去抖動後的姿態）
+  // slamCam：SLAM 那一幀的原始姿態，所有計算（平面、上色、校正）都用它
   const camera = new THREE.PerspectiveCamera(60, cw / ch, 0.001, 1000);
+  const slamCam = new THREE.PerspectiveCamera(60, cw / ch, 0.001, 1000);
   scene.add(camera);
+  const predictor = new PosePredictor();
   addSceneLights(scene);
 
   // 瞄準圈（與 WebXR 模式同樣外觀）：顯示畫面中心射線打到融合平面的位置
@@ -186,15 +194,43 @@ export async function startSlam(ui, opts = {}) {
   let pendingMeta = null;
   let recalibrated = false;
   let upWorld = null; // 重力「上」方向（SLAM 世界座標，隨時間平均）
+  let upFlip = false; // 感測器正負號被判斷反了時設為 true
+  const upSide = { right: 0, wrong: 0 };
+  let lastTrackT = 0; // 最後一次成功追蹤的時間
+  let pendingReplace = null; // 追蹤中斷後要自動放回的模型位置
+  const HOLD_MS = 1500; // 追蹤短暫遺失時，靠陀螺儀維持顯示的時間
+  // 場景尺度：相機到平面的典型距離（單眼 SLAM 的單位是任意的）
+  const sceneScale = () => {
+    if (!fusion.samples.length) return predictor.scale || 1;
+    const d = fusion.samples.map((s) => s.dist).sort((a, b) => a - b);
+    return d[d.length >> 1] || 1;
+  };
   const anchor = new THREE.Vector3();
   const scanTarget = opts.scanDeg || 180;
   let coverage = new ScanCoverage(scanTarget);
   const fusion = new PlaneFusion();
   let calib = new FocalCalibrator();
-  const debug = (window.__slamDebug = { counts: {}, planes: { found: 0, none: 0 } });
+  const debug = (window.__slamDebug = { counts: {}, planes: { found: 0, none: 0 }, fusion, camera, slamCam, holder });
 
-  const tmpPlane = new THREE.Object3D();
   const raycaster = new THREE.Raycaster();
+  const tiles = new CoverageTiles(scene);
+
+  // 把這一幀追蹤到的特徵點投到融合平面上，打到的格子上色
+  function paintCoverage(points) {
+    if (!fusion.ready || !points || !points.length) return;
+    const dists = fusion.samples.map((s) => s.dist).sort((a, b) => a - b);
+    const scale = dists[dists.length >> 1] || 1;
+    tiles.setPlane(fusion.normal, fusion.center, scale * 0.06);
+    const step = Math.max(1, Math.floor(points.length / 150)); // 每幀最多投 150 個點
+    const ndc = new THREE.Vector2();
+    for (let i = 0; i < points.length; i += step) {
+      ndc.set((points[i].x / pw) * 2 - 1, -(points[i].y / ph) * 2 + 1);
+      raycaster.setFromCamera(ndc, slamCam);
+      const hit = fusion.intersect(raycaster.ray.origin, raycaster.ray.direction);
+      if (hit && hit.distanceTo(slamCam.position) < scale * 4) tiles.addPoint(hit);
+    }
+    tiles.update();
+  }
   const tmpQ = new THREE.Quaternion();
 
   async function startEngine(fov) {
@@ -212,8 +248,9 @@ export async function startSlam(ui, opts = {}) {
     focal = intrinsics.fy;
     fovParam = fov;
     // Three.js 相機視角要和 SLAM 使用的焦距一致，模型才會貼在畫面上的正確位置
-    camera.fov = THREE.MathUtils.radToDeg(2 * Math.atan(ph / 2 / focal));
+    camera.fov = slamCam.fov = THREE.MathUtils.radToDeg(2 * Math.atan(ph / 2 / focal));
     camera.updateProjectionMatrix();
+    slamCam.updateProjectionMatrix();
     worker.onmessage = onResult;
   }
 
@@ -225,21 +262,27 @@ export async function startSlam(ui, opts = {}) {
     coverage.reset();
     calib.samples.length = 0; // 新地圖的座標系不同，舊樣本不能再配對
     upWorld = null;
+    upSide.right = upSide.wrong = 0;
+    tiles.clear();
+    tiles.visible = true;
   }
 
   function badge() {
     const vdeg = camera.fov.toFixed(0);
-    const mode = syncMode ? '同步畫面' : '即時畫面';
-    ui.setBadge(`${mode} · 延遲 ${latency.toFixed(0)} ms · ${pw}×${ph} · 視角 ${vdeg}°（${calibInfo}）`);
+    const mode = syncMode ? '同步畫面' : sensors.qReady ? '即時畫面＋陀螺儀預測' : '即時畫面';
+    ui.setBadge(`${mode} · 延遲 ${latency.toFixed(0)} ms · ${pw}×${ph} · ${vdeg}°（${calibInfo}）`);
   }
 
   function updateScanUI() {
-    const planeRatio = Math.min(1, fusion.inliers / 20);
+    const planeRatio = fusion.ready ? Math.min(1, fusion.inliers / 15) : 0;
     const progress = 0.6 * coverage.ratio + 0.4 * planeRatio;
     const imu = canCalibrate && sensors.qReady ? ` · 視角樣本 ${calib.count}` : '';
+    const area = tiles.count ? ` · 已掃區塊 ${tiles.count}` : '';
+    // 沒有重力感測器時，平面方向要靠「在不同位置看到的平面」擬合，必須實際移動過
+    const tiltHint = !upWorld && fusion.received >= 8 && !fusion.ready ? ' · 請多往不同方向移動' : '';
     ui.scan.set(
       progress,
-      `掃描 ${coverage.degrees}°／${coverage.target}° · 平面樣本 ${fusion.inliers}${imu}`,
+      `掃描 ${coverage.degrees}°／${coverage.target}° · 平面樣本 ${fusion.inliers}／${fusion.received}${area}${imu}${tiltHint}`,
       fusion.ready
     );
     if (progress >= 1) finishScan();
@@ -252,8 +295,8 @@ export async function startSlam(ui, opts = {}) {
     const ratio = canCalibrate ? calib.ratio : null;
     if (ratio) {
       const fNew = focal * ratio;
-      const saved = saveFocal(toNorm(fNew));
-      if (saved) calibInfo = `視角已校正 ${saved.sessions} 次`;
+      const saved = saveFocal(toNorm(fNew), 'slam');
+      if (saved) calibInfo = describeFocal(saved);
       if (Math.abs(ratio - 1) > 0.08 && !recalibrated) {
         // 差太多：用新的焦距重開 SLAM，掃描目標減半
         recalibrated = true;
@@ -269,6 +312,7 @@ export async function startSlam(ui, opts = {}) {
     }
 
     phase = 'ready';
+    tiles.visible = false;
     ui.scan.hide();
     ui.setStatus('點螢幕放置模型');
   }
@@ -276,6 +320,11 @@ export async function startSlam(ui, opts = {}) {
 
   function onResult(e) {
     const r = e.data;
+    if (r.type === 'nobitmap') {
+      useBitmap = false;
+      busy = false;
+      return;
+    }
     if (r.type !== 'result') return;
     busy = false;
     const meta = pendingMeta;
@@ -287,53 +336,113 @@ export async function startSlam(ui, opts = {}) {
     debug.calibRatio = calib.ratio;
     debug.calibCount = calib.count;
     debug.fov = fovParam;
+    debug.useBitmap = useBitmap;
+    debug.slamMs = slamMs;
 
     dotCtx.clearRect(0, 0, cw, ch);
     if (phase === 'restarting') return;
 
     if (r.status === STATUS_TRACKING) {
       tracking = true;
-      applyPose(r.pose, camera);
-      camera.updateMatrixWorld();
+      applyPose(r.pose, slamCam);
+      slamCam.updateMatrixWorld();
+      lastTrackT = performance.now();
+      predictor.update(slamCam.position, slamCam.quaternion, meta?.imuQ, meta?.t0 ?? performance.now(), sceneScale());
 
       if (phase === 'init') {
-        phase = 'scan';
-        ui.scan.show();
-        ui.setStatus('慢慢環顧四周，掃描要活動的範圍');
+        // AlvaAR 只找「和初始化時鏡頭方向垂直」的平面，所以初始化當下鏡頭必須朝下；沒朝下就重來
+        if (sensors.upReady && Math.abs(sensors.upDevice.z) < 0.8) {
+          worker.postMessage({ type: 'reset' });
+          ui.setStatus('初始化時鏡頭沒有朝下，請朝下對準地面再平移');
+          badge();
+          return;
+        }
+        if (pendingReplace) {
+          // 追蹤中斷後自動復原：不用重新掃描，找到平面就把模型放回原來在畫面上的位置
+          phase = 'recover';
+          ui.setStatus('追蹤已重建，正在找回平面…');
+        } else {
+          phase = 'scan';
+          ui.scan.show();
+          ui.setStatus('鏡頭保持朝下，沿著活動範圍慢慢走一圈');
+        }
       }
 
       // 重力方向：裝置座標 → SLAM 世界座標（相機本地座標 = 裝置座標）
       if (sensors.upReady) {
-        const u = sensors.upDevice.clone().applyQuaternion(camera.quaternion);
+        const u = sensors.upDevice.clone().applyQuaternion(slamCam.quaternion);
+        if (upFlip) u.negate();
         upWorld = upWorld ? upWorld.lerp(u, 0.05).normalize() : u;
       }
 
-      if (phase === 'scan' && canCalibrate && meta?.imuQ) calib.add(camera.quaternion, meta.imuQ, relativeRotation);
+      if (phase === 'scan' && canCalibrate && meta?.imuQ) calib.add(slamCam.quaternion, meta.imuQ, relativeRotation);
 
       if (r.plane) {
-        applyPose(r.plane, tmpPlane);
-        const n = Z.clone().applyQuaternion(tmpPlane.quaternion);
-        fusion.add(tmpPlane.position, n, upWorld, camera.position);
+        // 只用 AlvaAR 平面的位置（內點中心）；它回傳的旋轉實測不可靠，法向量由融合自己算
+        const pl = r.plane;
+        const p = new THREE.Vector3(pl[12], -pl[13], -pl[14]);
+        const camFwd = new THREE.Vector3(0, 0, -1).applyQuaternion(slamCam.quaternion);
+        // 沒有重力感測器時的法向量先驗：掃描期間視線方向的平均（取反向）
+        if (!upWorld && (phase === 'scan' || !fusion.prior)) {
+          fusion.prior = fusion.prior ? fusion.prior.lerp(camFwd.clone().negate(), 0.05).normalize() : camFwd.clone().negate();
+        }
+        if (upWorld && Number.isFinite(p.x)) {
+          // 鏡頭看著地面／桌面時一定是往下看：重力「上」若和鏡頭朝向同側，代表感測器正負號判斷錯了，翻過來
+          if (upWorld.dot(camFwd) > 0) upSide.wrong++;
+          else upSide.right++;
+          if (upSide.wrong > upSide.right + 3) {
+            upFlip = !upFlip;
+            upWorld.negate();
+            upSide.wrong = upSide.right = 0;
+            fusion.reset();
+          }
+        }
+        fusion.add(p, upWorld, slamCam.position);
+        if (phase === 'recover' && fusion.ready) {
+          raycaster.setFromCamera(pendingReplace.ndc, slamCam);
+          const hit = fusion.intersect(raycaster.ray.origin, raycaster.ray.direction) || fusion.center;
+          userScale = pendingReplace.userScale;
+          pendingReplace = null;
+          tiles.visible = false;
+          place(hit, slamCam);
+          ui.setStatus('已自動放回模型');
+        }
       }
 
       if (phase === 'scan') {
-        const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion);
-        coverage.add(fwd, upWorld || fusion.normal || new THREE.Vector3(0, 1, 0));
+        const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(slamCam.quaternion);
+        const camUp = new THREE.Vector3(0, 1, 0).applyQuaternion(slamCam.quaternion);
+        coverage.add(fwd, upWorld || fusion.normal || new THREE.Vector3(0, 1, 0), camUp);
+        paintCoverage(r.points);
         updateScanUI();
       }
-      if (holder.visible) model.root.visible = true;
     } else {
       tracking = false;
       reticle.visible = false;
-      model.root.visible = false;
       if (r.status === STATUS_RESET) {
-        // AlvaAR 重建地圖後座標系不同，掃描結果與放置位置都失效
-        resetMapState();
-        ui.scan.show();
-        ui.scan.set(0, '追蹤中斷，需要重新掃描', false);
-        ui.setStatus('追蹤中斷，請左右平移手機重新建立');
+        // AlvaAR 重建地圖後座標系不同，舊的平面與位置都失效。
+        // 若模型已放置：記下它在畫面上的位置，新地圖建好、找到平面後自動放回去
+        if (phase === 'placed' || phase === 'recover') {
+          if (phase === 'placed') {
+            const ndc = holder.position.clone().project(camera);
+            pendingReplace = {
+              ndc: new THREE.Vector2(THREE.MathUtils.clamp(ndc.x, -0.9, 0.9), THREE.MathUtils.clamp(ndc.y, -0.9, 0.9)),
+              userScale,
+            };
+          }
+          resetMapState();
+          predictor.reset();
+          ui.setStatus('追蹤中斷，正在重建（模型會自動放回）');
+        } else {
+          resetMapState();
+          predictor.reset();
+          ui.scan.show();
+          ui.scan.set(0, '追蹤中斷，需要重新掃描', false);
+          ui.setStatus('追蹤中斷，請左右平移手機重新建立');
+        }
       } else if (phase === 'init') {
-        ui.setStatus('左右平移手機，建立追蹤');
+        const base = sensors.upReady ? '鏡頭朝下對準地面，左右平移手機' : '鏡頭朝下對準地面或桌面，左右平移手機';
+        ui.setStatus(pendingReplace ? `${base}（模型會自動放回）` : base);
       } else {
         ui.setStatus('追蹤暫時遺失，請回到剛才的畫面');
       }
@@ -346,8 +455,11 @@ export async function startSlam(ui, opts = {}) {
     }
 
     if (syncMode && meta?.synced) {
-      // 背景換成這次計算用的畫面，並立刻用同一個姿態畫模型，兩者在同一個時間點更新
+      // 背景換成這次計算用的畫面，並立刻用同一個（未預測的）姿態畫模型，兩者在同一個時間點更新
       syncCtx.drawImage(pendingCanvas, 0, 0);
+      camera.position.copy(slamCam.position);
+      camera.quaternion.copy(slamCam.quaternion);
+      camera.updateMatrixWorld();
       renderer.render(scene, camera);
     }
     badge();
@@ -357,32 +469,49 @@ export async function startSlam(ui, opts = {}) {
   function sendFrame() {
     if (!running || busy || !worker || phase === 'restarting' || video.readyState < 2) return;
     if (video.currentTime === lastVideoTime) return; // 同一張畫面不重複送
+    // 初始化前：有重力感測器時，等鏡頭朝下（與垂直夾角 < 25°）才開始送畫面
+    // （用絕對值：iOS 正負號可能判斷反，朝下或朝上都先放行，朝天花板的情況很少）
+    if (phase === 'init' && !tracking && sensors.upReady && Math.abs(sensors.upDevice.z) < 0.9) {
+      const tilt = Math.round((Math.acos(Math.min(1, Math.abs(sensors.upDevice.z))) * 180) / Math.PI);
+      ui.setStatus(`請把鏡頭朝下對準地面（目前偏 ${tilt}°）`);
+      return;
+    }
     lastVideoTime = video.currentTime;
     const t0 = performance.now();
-    procCtx.drawImage(video, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, pw, ph);
     // 同步模式：同一瞬間另存一張顯示用的高解析畫面
     if (syncMode) pendingCtx.drawImage(video, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, pendingCanvas.width, pendingCanvas.height);
-    const img = procCtx.getImageData(0, 0, pw, ph);
     frameCount++;
     // 找平面：掃描時每 3 幀一次；掃描完成後每 15 幀一次，只用來微調平面（減輕運算）
-    const every = phase === 'scan' || phase === 'init' ? 3 : 15;
+    const every = phase === 'scan' || phase === 'init' || phase === 'recover' ? 3 : 15;
     const findPlane = tracking && frameCount % every === 0;
     pendingMeta = { imuQ: sensors.qReady ? sensors.q.clone() : null, t0, synced: syncMode };
     busy = true;
-    worker.postMessage(
-      { type: 'frame', buffer: img.data.buffer, findPlane, iterations: 120, wantPoints: phase === 'scan' },
-      [img.data.buffer]
-    );
-  }
+    const msg = { type: 'frame', findPlane, iterations: 120, wantPoints: phase === 'scan' };
 
-  function place(point) {
+    if (useBitmap) {
+      // 快速路徑：瀏覽器在背景裁切、縮小成處理用的尺寸，Worker 裡再讀像素（主執行緒不卡）
+      createImageBitmap(video, crop.sx, crop.sy, crop.sw, crop.sh, { resizeWidth: pw, resizeHeight: ph, resizeQuality: 'low' })
+        .then((bitmap) => worker.postMessage({ ...msg, bitmap }, [bitmap]))
+        .catch(() => {
+          useBitmap = false; // 不支援就退回一般路徑
+          busy = false;
+        });
+      return;
+    }
+    procCtx.drawImage(video, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, pw, ph);
+    const img = procCtx.getImageData(0, 0, pw, ph);
+    worker.postMessage({ ...msg, buffer: img.data.buffer }, [img.data.buffer]);
+  }
+  let useBitmap = typeof createImageBitmap === 'function' && typeof OffscreenCanvas !== 'undefined' && !opts.noBitmap;
+
+  function place(point, cam = camera) {
     anchor.copy(point);
-    baseScale = camera.position.distanceTo(point) * 0.35;
+    baseScale = cam.position.distanceTo(point) * 0.35;
     applyModelScale();
     holder.position.copy(point);
     holder.quaternion.setFromUnitVectors(Z, fusion.normal);
     holder.updateMatrixWorld(true);
-    const local = upright.worldToLocal(camera.position.clone());
+    const local = upright.worldToLocal(cam.position.clone());
     model.root.rotation.y = Math.atan2(local.x, local.z); // 面向使用者
     holder.visible = true;
     phase = 'placed';
@@ -391,6 +520,17 @@ export async function startSlam(ui, opts = {}) {
 
   function loop(t) {
     if (!running) return;
+    const now = performance.now();
+    const lost = !tracking;
+
+    // 即時畫面：陀螺儀預測旋轉、位置去抖動並往前預測。同步畫面在 onResult 裡直接用原始姿態。
+    if (!syncMode) {
+      predictor.apply(camera, sensors.qReady ? sensors.q : null, now, { predictPosition: !lost });
+    }
+
+    // 追蹤短暫遺失：已放置的模型靠陀螺儀維持顯示一小段時間（類似 ARCore 的「受限追蹤」）
+    const holding = lost && phase === 'placed' && sensors.qReady && now - lastTrackT < HOLD_MS;
+    model.root.visible = !lost || holding;
 
     if (tracking && fusion.ready && phase !== 'scan' && phase !== 'init') {
       // 瞄準圈：畫面中心射線 ∩ 融合平面
@@ -446,7 +586,16 @@ export async function startSlam(ui, opts = {}) {
   ui.setStatus('左右平移手機，建立追蹤');
   badge();
 
-  // 追蹤用計時器（約 30 fps）驅動，不綁在畫面更新上，畫面掉幀時追蹤仍能持續
+  // 送畫面時機：有「新影格通知」（requestVideoFrameCallback）就在每張新畫面出現時立刻送，延遲最小；
+  // 另外保留約 30 fps 的計時器當備援（畫面掉幀或背景分頁時通知可能變慢）
+  if ('requestVideoFrameCallback' in HTMLVideoElement.prototype) {
+    const onVideoFrame = () => {
+      if (!running) return;
+      sendFrame();
+      video.requestVideoFrameCallback(onVideoFrame);
+    };
+    video.requestVideoFrameCallback(onVideoFrame);
+  }
   const frameTimer = setInterval(sendFrame, 33);
   requestAnimationFrame(loop);
   window.addEventListener('pointerup', onTap);
@@ -455,7 +604,9 @@ export async function startSlam(ui, opts = {}) {
   return {
     reset() {
       worker.postMessage({ type: 'reset' });
+      pendingReplace = null;
       resetMapState();
+      predictor.reset();
       ui.scan.show();
       ui.scan.set(0, '重新掃描', false);
       ui.setStatus('左右平移手機，建立追蹤');

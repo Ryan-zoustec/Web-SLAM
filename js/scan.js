@@ -14,10 +14,12 @@ export class ScanCoverage {
     this.e1 = null;
     this.up = null;
   }
-  add(forward, up) {
+  // forward：鏡頭朝向；camUp：手機頂端方向（鏡頭朝下時，用手機頂端指的方向當作「面向」）
+  add(forward, up, camUp = null) {
     if (!this.up) this.up = up.clone();
     const f = forward.clone().addScaledVector(this.up, -forward.dot(this.up));
-    if (f.length() < 0.25) return; // 幾乎垂直朝下/朝上時不算方向
+    if (camUp) f.add(camUp.clone().addScaledVector(this.up, -camUp.dot(this.up)));
+    if (f.length() < 0.25) return;
     f.normalize();
     if (!this.e1) this.e1 = f.clone();
     const e2 = new THREE.Vector3().crossVectors(this.up, this.e1);
@@ -32,8 +34,79 @@ export class ScanCoverage {
   }
 }
 
-// 把很多次「單幀平面估計」融合成一個穩定的平面：n·x = d
-// 有重力方向時，只收接近水平的平面並把法向量往重力拉；沒有時用多數決。
+// 把很多次「單幀平面偵測」融合成一個穩定的平面：n·x = d
+// 只用 AlvaAR 回傳的「平面內點中心」位置，不用它的旋轉（實測不可靠）：
+//   - 有重力方向：法向量 = 重力「上」，高度取各中心點的中位數並剔除離群（地板／桌面取多數那層）
+//   - 沒有重力：用 RANSAC 對各中心點擬合平面，再用 PCA 精修；中心點分布夠開（移動過）才算可靠
+const _v = new THREE.Vector3();
+
+// 3×3 對稱矩陣最小特徵值對應的特徵向量（Jacobi 法）
+function smallestEigenvector(c) {
+  const a = [
+    [c[0], c[1], c[2]],
+    [c[1], c[3], c[4]],
+    [c[2], c[4], c[5]],
+  ];
+  const v = [
+    [1, 0, 0],
+    [0, 1, 0],
+    [0, 0, 1],
+  ];
+  for (let sweep = 0; sweep < 20; sweep++) {
+    for (const [p, q] of [
+      [0, 1],
+      [0, 2],
+      [1, 2],
+    ]) {
+      if (Math.abs(a[p][q]) < 1e-12) continue;
+      const theta = (a[q][q] - a[p][p]) / (2 * a[p][q]);
+      const t = Math.sign(theta || 1) / (Math.abs(theta) + Math.sqrt(theta * theta + 1));
+      const cs = 1 / Math.sqrt(t * t + 1);
+      const sn = t * cs;
+      for (let k = 0; k < 3; k++) {
+        const akp = a[k][p];
+        const akq = a[k][q];
+        a[k][p] = cs * akp - sn * akq;
+        a[k][q] = sn * akp + cs * akq;
+      }
+      for (let k = 0; k < 3; k++) {
+        const apk = a[p][k];
+        const aqk = a[q][k];
+        a[p][k] = cs * apk - sn * aqk;
+        a[q][k] = sn * apk + cs * aqk;
+      }
+      for (let k = 0; k < 3; k++) {
+        const vkp = v[k][p];
+        const vkq = v[k][q];
+        v[k][p] = cs * vkp - sn * vkq;
+        v[k][q] = sn * vkp + cs * vkq;
+      }
+    }
+  }
+  const ev = [a[0][0], a[1][1], a[2][2]];
+  const order = [0, 1, 2].sort((i, j) => ev[i] - ev[j]);
+  const vecs = order.map((i) => new THREE.Vector3(v[0][i], v[1][i], v[2][i]).normalize());
+  return { vec: vecs[0], vecs, values: order.map((k) => ev[k]) };
+}
+
+function fitPlanePCA(points) {
+  const m = points.reduce((acc, p) => acc.add(p), new THREE.Vector3()).divideScalar(points.length);
+  const c = [0, 0, 0, 0, 0, 0]; // xx xy xz yy yz zz
+  for (const p of points) {
+    const x = p.x - m.x;
+    const y = p.y - m.y;
+    const z = p.z - m.z;
+    c[0] += x * x;
+    c[1] += x * y;
+    c[2] += x * z;
+    c[3] += y * y;
+    c[4] += y * z;
+    c[5] += z * z;
+  }
+  const { vec, vecs, values } = smallestEigenvector(c.map((x) => x / points.length));
+  return { normal: vec, major: vecs[2], centroid: m, values };
+}
+
 export class PlaneFusion {
   constructor(maxSamples = 150) {
     this.max = maxSamples;
@@ -45,21 +118,20 @@ export class PlaneFusion {
     this.d = 0;
     this.center = new THREE.Vector3();
     this.inliers = 0;
+    this.received = 0; // 收到的平面偵測次數
+    this.mode = null; // 'gravity' | 'fit' | 'line+prior'
+    this.prior = null; // 沒有重力時的法向量先驗
   }
   get ready() {
     return this.normal !== null && this.inliers >= 4;
   }
 
-  // p: 平面上一點、n: 法向量、up: 世界座標的上方（可為 null）、camPos: 相機位置
-  add(p, n, up, camPos) {
-    n = n.clone().normalize();
-    if (up) {
-      if (n.dot(up) < 0) n.negate();
-      if (n.angleTo(up) > 25 * DEG) return false; // 不是水平面（牆面等），丟掉
-    } else if (camPos && n.dot(camPos.clone().sub(p)) < 0) {
-      n.negate(); // 法向量朝向相機那一側
-    }
-    this.samples.push({ p: p.clone(), n });
+  // p: 這次偵測的平面內點中心、up: 世界座標的上方（可為 null）、camPos: 相機位置
+  add(p, up, camPos) {
+    if (![p.x, p.y, p.z].every(Number.isFinite)) return false;
+    this.received++;
+    const c = camPos ? camPos.clone() : new THREE.Vector3();
+    this.samples.push({ p: p.clone(), c, dist: camPos ? camPos.distanceTo(p) : 1 });
     if (this.samples.length > this.max) this.samples.shift();
     this.solve(up);
     return true;
@@ -67,31 +139,74 @@ export class PlaneFusion {
 
   solve(up) {
     const S = this.samples;
-    if (!S.length) return;
+    const dists = S.map((s) => s.dist).sort((a, b) => a - b);
+    const scale = dists[dists.length >> 1] || 1; // 場景尺度（相機到平面的典型距離）
+    let n;
 
-    // 1) 法向量：從重力（或平均）出發，取夾角 12° 內的樣本反覆平均
-    let ref = up ? up.clone() : S.reduce((a, s) => a.add(s.n), new THREE.Vector3()).normalize();
-    let inl = S;
-    for (let it = 0; it < 3; it++) {
-      inl = S.filter((s) => s.n.angleTo(ref) < 12 * DEG);
-      if (!inl.length) return;
-      ref = inl.reduce((a, s) => a.add(s.n), new THREE.Vector3()).normalize();
+    if (up) {
+      n = up.clone().normalize();
+      this.mode = 'gravity';
+    } else if (this.prior) {
+      // 沒有重力感測器：假設使用者照提示「鏡頭朝下」看著平面，法向量 ≈ 平均視線的反方向。
+      // （實測 AlvaAR 的平面旋轉與中心點分布都不足以可靠地擬合方向）
+      n = this.prior.clone().normalize();
+      this.mode = 'view';
+    } else {
+      // 備用：RANSAC 對中心點擬合
+      if (S.length < 6) return;
+      const tol = 0.03 * scale;
+      let best = null;
+      let bestCount = 0;
+      for (let it = 0; it < 80; it++) {
+        const a = S[(Math.random() * S.length) | 0].p;
+        const b = S[(Math.random() * S.length) | 0].p;
+        const cc = S[(Math.random() * S.length) | 0].p;
+        const cand = _v.subVectors(b, a).clone().cross(cc.clone().sub(a));
+        if (cand.length() < 1e-4 * scale * scale) continue; // 三點幾乎共線
+        cand.normalize();
+        const count = S.reduce((k, s) => k + (Math.abs(cand.dot(s.p) - cand.dot(a)) < tol ? 1 : 0), 0);
+        if (count > bestCount) {
+          bestCount = count;
+          best = { n: cand, a: a.clone() };
+        }
+      }
+      if (!best || bestCount < 5) return;
+      const inl = S.filter((s) => Math.abs(best.n.dot(s.p) - best.n.dot(best.a)) < tol).map((s) => s.p);
+      const fit = fitPlanePCA(inl);
+      if (fit.values[1] > 0.15 * fit.values[2]) {
+        // 中心點在平面上往兩個方向都散開：平面方向可以直接擬合
+        n = fit.normal;
+        this.mode = 'fit';
+      } else {
+        // 中心點大致沿一條線（只往一個方向移動）：那條線一定在平面上，
+        // 剩下的傾斜角用先驗補（AlvaAR 初始化時鏡頭朝下 → 平面法向量 ≈ 世界 +Z）
+        const prior = this.prior || new THREE.Vector3(0, 0, 1);
+        n = prior.clone().addScaledVector(fit.major, -prior.dot(fit.major));
+        if (n.lengthSq() < 1e-6) return;
+        n.normalize();
+        this.mode = 'line+prior';
+      }
     }
-    // 重力先驗：差不到 10° 時，大部分相信重力（單眼 SLAM 的傾斜誤差通常比 IMU 大）
-    if (up && ref.angleTo(up) < 10 * DEG) ref.lerp(up, 0.7).normalize();
 
-    // 2) 高度：中位數，再用 MAD 剔除離群（例如地板和桌面混在一起時取多數那層）
-    const ds = inl.map((s) => ref.dot(s.p)).sort((a, b) => a - b);
+    // 法向量朝向相機那一側（相機一定在它看著的平面上方）
+    if (this.mode === 'fit' || this.mode === 'line+prior') {
+      const side = S.reduce((acc, s) => acc + n.dot(_v.subVectors(s.c, s.p)), 0);
+      if (side < 0) n.negate();
+    }
+
+    // 高度：中位數，再剔除離群；容許誤差至少是相機距離的 5%
+    const ds = S.map((s) => n.dot(s.p)).sort((a, b) => a - b);
     const med = ds[ds.length >> 1];
-    const mad = [...ds].map((x) => Math.abs(x - med)).sort((a, b) => a - b)[ds.length >> 1] || 1e-6;
-    const keep = inl.filter((s) => Math.abs(ref.dot(s.p) - med) <= 3 * mad + 1e-6);
-    const d = keep.reduce((a, s) => a + ref.dot(s.p), 0) / keep.length;
+    const mad = ds.map((x) => Math.abs(x - med)).sort((a, b) => a - b)[ds.length >> 1];
+    const tol = Math.max(3 * mad, 0.05 * scale);
+    const keep = S.filter((s) => Math.abs(n.dot(s.p) - med) <= tol);
+    if (!keep.length) return;
 
-    this.normal = ref;
-    this.d = d;
+    this.normal = n;
+    this.d = keep.reduce((a, s) => a + n.dot(s.p), 0) / keep.length;
     this.inliers = keep.length;
     this.center = keep.reduce((a, s) => a.add(s.p), new THREE.Vector3()).divideScalar(keep.length);
-    this.center.addScaledVector(ref, d - ref.dot(this.center));
+    this.center.addScaledVector(n, this.d - n.dot(this.center));
   }
 
   // 射線與平面交點（沒有交點回傳 null）

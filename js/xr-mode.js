@@ -3,6 +3,8 @@
 import * as THREE from 'three';
 import { createModel, addSceneLights } from './model.js';
 import { ScanCoverage } from './scan.js';
+import { CoverageTiles } from './coverage-tiles.js';
+import { saveFocal } from './fov-presets.js';
 
 export async function isXRSupported() {
   try {
@@ -56,6 +58,32 @@ export async function startXR(ui, opts = {}) {
   const viewerSpace = await session.requestReferenceSpace('viewer');
   const hitSource = await session.requestHitTestSource({ space: viewerSpace });
 
+  // 掃描用：畫面上 3×3 條射線同時做 hit-test，打到平面的地方在地上上色（每格 12 公分）
+  const tiles = new CoverageTiles(scene);
+  const scanSources = [];
+  if (typeof XRRay !== 'undefined') {
+    for (const x of [-0.3, 0, 0.3]) {
+      for (const y of [-0.45, -0.15, 0.15]) {
+        try {
+          const offsetRay = new XRRay({ x: 0, y: 0, z: 0, w: 1 }, { x, y, z: -1, w: 0 });
+          scanSources.push(await session.requestHitTestSource({ space: viewerSpace, offsetRay }));
+        } catch {
+          /* 不支援 offsetRay 的瀏覽器只用中央那條 */
+        }
+      }
+    }
+  }
+  const hitPos = new THREE.Vector3();
+  function paintHit(result) {
+    const pose = result.getPose(refSpace);
+    if (!pose) return;
+    const t = pose.transform.position;
+    hitPos.set(t.x, t.y, t.z);
+    if (!tiles.frame) tiles.setPlane(new THREE.Vector3(0, 1, 0), hitPos, 0.12);
+    // 不同高度的平面（地板、桌面）分開看：離目前格子平面 8 公分以上的不畫
+    if (Math.abs(hitPos.y - tiles.frame.origin.y) < 0.08) tiles.addPoint(hitPos);
+  }
+
   const anchorsSupported = session.enabledFeatures ? session.enabledFeatures.includes('anchors') : true;
   ui.setBadge(`WebXR · 裝置原生追蹤${anchorsSupported ? ' · 錨點' : ''}`);
   ui.setStatus('慢慢環顧四周，掃描要活動的範圍');
@@ -74,6 +102,9 @@ export async function startXR(ui, opts = {}) {
   const finishScan = () => {
     if (!scanning || hitFrames < 5) return;
     scanning = false;
+    tiles.visible = false;
+    for (const s of scanSources) s.cancel?.();
+    scanSources.length = 0;
     ui.scan.hide();
     ui.setStatus('點螢幕放置模型');
   };
@@ -116,7 +147,26 @@ export async function startXR(ui, opts = {}) {
   // 點工具列時不要觸發放置
   ui.toolbar.addEventListener('beforexrselect', (e) => e.preventDefault());
 
+  // 讀出 ARCore 的相機視角存起來：同一支手機之後用相機 SLAM 模式（?slam）時直接用這個值
+  let focalSaved = false;
+  function saveArcoreFocal(frame) {
+    const vp = frame.getViewerPose(refSpace);
+    if (!vp || !vp.views.length) return;
+    const pm = vp.views[0].projectionMatrix;
+    // 直向：螢幕長邊是高度 → pm[5] = 1 / tan(垂直半視角)；焦距 ÷ 長邊 = pm[5] / 2
+    // （手機螢幕比相機影像窄，畫面是把相機影像左右裁掉，長邊視角與相機一致）
+    const portrait = window.innerHeight >= window.innerWidth;
+    const fNorm = (portrait ? pm[5] : pm[0]) / 2;
+    if (Number.isFinite(fNorm) && fNorm > 0.3 && fNorm < 2) {
+      saveFocal(fNorm, 'xr');
+      const deg = (2 * Math.atan(1 / (2 * fNorm)) * 180) / Math.PI;
+      ui.setBadge(`WebXR · 裝置原生追蹤 · 相機長邊視角 ${deg.toFixed(1)}°（已記錄）`);
+    }
+    focalSaved = true;
+  }
+
   renderer.setAnimationLoop((t, frame) => {
+    if (frame && !focalSaved) saveArcoreFocal(frame);
     if (frame) {
       const hits = frame.getHitTestResults(hitSource);
       if (hits.length) {
@@ -134,10 +184,21 @@ export async function startXR(ui, opts = {}) {
       }
 
       if (scanning) {
-        renderer.xr.getCamera().getWorldDirection(fwd);
-        coverage.add(fwd, up);
+        if (hits.length) paintHit(hits[0]);
+        for (const src of scanSources) {
+          const r = frame.getHitTestResults(src);
+          if (r.length) paintHit(r[0]);
+        }
+        tiles.update();
+        const xrCam = renderer.xr.getCamera();
+        xrCam.getWorldDirection(fwd);
+        coverage.add(fwd, up, new THREE.Vector3(0, 1, 0).applyQuaternion(xrCam.quaternion));
         const progress = 0.6 * coverage.ratio + 0.4 * Math.min(1, hitFrames / 60);
-        ui.scan.set(progress, `掃描 ${coverage.degrees}°／${coverage.target}° · 平面偵測 ${hitFrames}`, hitFrames >= 5);
+        ui.scan.set(
+          progress,
+          `掃描 ${coverage.degrees}°／${coverage.target}° · 平面偵測 ${hitFrames} · 已掃區塊 ${tiles.count}`,
+          hitFrames >= 5
+        );
         if (progress >= 1) finishScan();
       }
 
@@ -153,6 +214,7 @@ export async function startXR(ui, opts = {}) {
   session.addEventListener('end', () => {
     renderer.setAnimationLoop(null);
     hitSource.cancel?.();
+    for (const s of scanSources) s.cancel?.();
     renderer.domElement.remove();
     renderer.dispose();
     ui.scan.hide();
