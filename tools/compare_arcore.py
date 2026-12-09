@@ -107,6 +107,51 @@ def main():
         print(f"{s:3d}s n={len(xs):2d} 偏移 {np.median([x['err'] for x in xs]):6.1f}px  dx={np.median([x['dx'] for x in xs]):6.1f} dy={np.median([x['dy'] for x in xs]):6.1f}  距離 {np.median([x['dist'] for x in xs]):.2f}m")
     out = Path(sys.argv[2]).with_name(Path(sys.argv[2]).stem + "_vs_arcore.json")
     out.write_text(json.dumps(res), encoding="utf-8")
+    write_video(rec, rows, A, frames, fps, W, H, k0, Path(sys.argv[2]).with_name(Path(sys.argv[2]).stem + "_vs_arcore.mp4"))
+
+
+def write_video(rec, rows, A, frames, fps, W, H, k0, out):
+    """同一段畫面上疊兩個放置點：綠 = ARCore（標準答案）、紅 = Web SLAM，連線長度就是偏移。"""
+    import subprocess
+
+    import cv2
+
+    ours = {}
+    for r in rows:
+        k = int(round(r["vt"] * fps - 0.5))
+        ours[k] = r
+    cap = cv2.VideoCapture(str(rec / "video.mp4"))
+    tmp = out.with_suffix(".raw.mp4")
+    vw = cv2.VideoWriter(str(tmp), cv2.VideoWriter_fourcc(*"mp4v"), fps, (W, H))
+    k = 0
+    while True:
+        ok, img = cap.read()
+        if not ok:
+            break
+        f = frames[k] if k < len(frames) else None
+        if k >= k0 and f:
+            t = project(A, f)
+            r = ours.get(k)
+            o = np.array(r["pts"][0][:2], dtype=float) if r and r["ok"] and r["pts"] else None
+            if t is not None and o is not None:
+                cv2.line(img, (int(t[0]), int(t[1])), (int(o[0]), int(o[1])), (255, 255, 255), 1)
+            if t is not None:
+                cv2.circle(img, (int(t[0]), int(t[1])), 10, (80, 220, 80), 3)
+            if o is not None:
+                cv2.circle(img, (int(o[0]), int(o[1])), 10, (60, 60, 240), 3)
+            label = f"{k}  ARCore=green  WebSLAM=red"
+            if t is not None and o is not None:
+                label += f"  {np.linalg.norm(o - t):.0f}px"
+            elif r and not r["ok"]:
+                label += "  WebSLAM lost"
+            cv2.putText(img, label, (8, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (0, 0, 0), 3)
+            cv2.putText(img, label, (8, 24), cv2.FONT_HERSHEY_SIMPLEX, 0.55, (255, 255, 255), 1)
+        vw.write(img)
+        k += 1
+    vw.release()
+    subprocess.run(["ffmpeg", "-loglevel", "error", "-y", "-i", str(tmp), "-c:v", "libx264", "-pix_fmt", "yuv420p", str(out)], check=True)
+    tmp.unlink()
+    print("對照影片：", out)
 
 
 if __name__ == "__main__":
