@@ -36,7 +36,8 @@ self.onmessage = async (e) => {
         const p = alva.findPlane(m.iterations || 150);
         plane = p ? Array.from(p) : null;
       }
-    } else {
+    }
+    if (status !== 1 || m.wantPoints) {
       points = alva.getFramePoints();
     }
 

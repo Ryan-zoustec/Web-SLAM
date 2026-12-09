@@ -30,9 +30,15 @@
 
   <div id="hud" hidden>
     <div id="status">準備中…</div>
+    <div id="scan" hidden>
+      <div class="bar"><div id="scan-fill"></div></div>
+      <div id="scan-text">掃描中…</div>
+      <button id="scan-done" disabled>完成掃描</button>
+    </div>
     <div id="toolbar">
       <button data-act="smaller" aria-label="縮小">－</button>
       <button data-act="bigger" aria-label="放大">＋</button>
+      <button data-act="sync" id="sync-btn" hidden>即時畫面</button>
       <button data-act="reset">重設</button>
       <button data-act="exit" id="exit-btn" hidden>結束</button>
     </div>

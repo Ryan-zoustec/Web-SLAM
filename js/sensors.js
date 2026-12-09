@@ -1,0 +1,60 @@
+// 手機動作感測器：提供「重力方向（裝置座標）」與「裝置姿態四元數」。
+// 用途：(1) 讓平面法向量對齊重力，修正平面傾斜；(2) 和 SLAM 的旋轉量比對，校正相機視角。
+// 桌機或拒絕授權時 available 為 false，其他功能照常運作。
+import * as THREE from 'three';
+
+const DEG = Math.PI / 180;
+const isIOS = /iP(hone|ad|od)/.test(navigator.userAgent) || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+
+export const sensors = {
+  upReady: false, // 重力方向可用
+  qReady: false, // 姿態可用
+  upDevice: new THREE.Vector3(0, 1, 0), // 「上」在裝置座標的方向（x 右、y 上、z 朝螢幕外）
+  q: new THREE.Quaternion(), // 裝置 → 地球座標
+};
+
+const rawUp = new THREE.Vector3();
+let upSamples = 0;
+const euler = new THREE.Euler();
+
+// 必須在使用者點擊的同一個事件裡呼叫（iOS 規定）
+export function requestSensorPermission() {
+  const asks = [];
+  if (typeof DeviceMotionEvent !== 'undefined' && DeviceMotionEvent.requestPermission) asks.push(DeviceMotionEvent.requestPermission());
+  if (typeof DeviceOrientationEvent !== 'undefined' && DeviceOrientationEvent.requestPermission) asks.push(DeviceOrientationEvent.requestPermission());
+  return Promise.allSettled(asks);
+}
+
+export function startSensors() {
+  window.addEventListener('devicemotion', (e) => {
+    const a = e.accelerationIncludingGravity;
+    if (!a || a.x == null) return;
+    // 低通濾波取出重力
+    const k = upSamples < 10 ? 0.5 : 0.1;
+    rawUp.set(rawUp.x + (a.x - rawUp.x) * k, rawUp.y + (a.y - rawUp.y) * k, rawUp.z + (a.z - rawUp.z) * k);
+    upSamples++;
+    if (rawUp.length() < 5) return;
+    // iOS 與 Android 的正負號相反：AR 使用時手機大致直立，用 y 分量判斷；判斷不了再看平台
+    const sign = Math.abs(rawUp.y) > 3 ? Math.sign(rawUp.y) : isIOS ? -1 : 1;
+    sensors.upDevice.copy(rawUp).multiplyScalar(sign).normalize();
+    sensors.upReady = upSamples > 5;
+  });
+
+  window.addEventListener('deviceorientation', (e) => {
+    if (e.alpha == null || e.beta == null || e.gamma == null) return;
+    // W3C：R = Rz(alpha)·Rx(beta)·Ry(gamma)
+    euler.set(e.beta * DEG, e.gamma * DEG, e.alpha * DEG, 'ZXY');
+    sensors.q.setFromEuler(euler);
+    sensors.qReady = true;
+  });
+}
+
+// 兩個姿態之間的相對旋轉（在第一個姿態的本地座標）：回傳角度與轉軸
+const _r = new THREE.Quaternion();
+export function relativeRotation(q1, q2) {
+  _r.copy(q1).invert().multiply(q2);
+  if (_r.w < 0) _r.set(-_r.x, -_r.y, -_r.z, -_r.w);
+  const angle = 2 * Math.acos(Math.min(1, _r.w));
+  const s = Math.sqrt(Math.max(1e-12, 1 - _r.w * _r.w));
+  return { angle, axis: new THREE.Vector3(_r.x / s, _r.y / s, _r.z / s) };
+}

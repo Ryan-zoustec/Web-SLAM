@@ -2,6 +2,7 @@
 // 平面偵測與追蹤都由裝置原生 SLAM 負責，網頁只做 hit-test 與錨點。
 import * as THREE from 'three';
 import { createModel, addSceneLights } from './model.js';
+import { ScanCoverage } from './scan.js';
 
 export async function isXRSupported() {
   try {
@@ -11,7 +12,7 @@ export async function isXRSupported() {
   }
 }
 
-export async function startXR(ui) {
+export async function startXR(ui, opts = {}) {
   const session = await navigator.xr.requestSession('immersive-ar', {
     requiredFeatures: ['hit-test'],
     optionalFeatures: ['anchors', 'dom-overlay'],
@@ -57,10 +58,26 @@ export async function startXR(ui) {
 
   const anchorsSupported = session.enabledFeatures ? session.enabledFeatures.includes('anchors') : true;
   ui.setBadge(`WebXR · 裝置原生追蹤${anchorsSupported ? ' · 錨點' : ''}`);
-  ui.setStatus('慢慢移動手機，掃描地面或桌面');
+  ui.setStatus('慢慢環顧四周，掃描要活動的範圍');
 
   let lastHit = null;
   let anchor = null;
+
+  // 掃描階段（與相機 SLAM 模式相同的流程）：先讓 ARCore 看過活動範圍，平面與追蹤會更穩
+  let scanning = true;
+  let hitFrames = 0;
+  const coverage = new ScanCoverage(opts.scanDeg || 180);
+  const up = new THREE.Vector3(0, 1, 0); // WebXR local 空間的 Y 軸就是重力反方向
+  const fwd = new THREE.Vector3();
+  ui.scan.show();
+  ui.scan.set(0, '掃描中…', false);
+  const finishScan = () => {
+    if (!scanning || hitFrames < 5) return;
+    scanning = false;
+    ui.scan.hide();
+    ui.setStatus('點螢幕放置模型');
+  };
+  ui.scan.onDone = finishScan;
 
   function faceCamera() {
     holder.updateMatrixWorld(true);
@@ -70,6 +87,10 @@ export async function startXR(ui) {
   }
 
   session.addEventListener('select', async () => {
+    if (scanning) {
+      ui.setStatus('先完成掃描，再點螢幕放置');
+      return;
+    }
     if (!lastHit) return;
     const pose = lastHit.getPose(refSpace);
     if (!pose) return;
@@ -104,11 +125,20 @@ export async function startXR(ui) {
         if (p) {
           reticle.matrix.fromArray(p.transform.matrix);
           reticle.visible = true;
-          if (!holder.visible) ui.setStatus('點螢幕放置模型');
+          hitFrames++;
+          if (!holder.visible && !scanning) ui.setStatus('點螢幕放置模型');
         }
       } else {
         lastHit = null;
         reticle.visible = false;
+      }
+
+      if (scanning) {
+        renderer.xr.getCamera().getWorldDirection(fwd);
+        coverage.add(fwd, up);
+        const progress = 0.6 * coverage.ratio + 0.4 * Math.min(1, hitFrames / 60);
+        ui.scan.set(progress, `掃描 ${coverage.degrees}°／${coverage.target}° · 平面偵測 ${hitFrames}`, hitFrames >= 5);
+        if (progress >= 1) finishScan();
       }
 
       if (anchor && holder.visible) {
@@ -125,6 +155,7 @@ export async function startXR(ui) {
     hitSource.cancel?.();
     renderer.domElement.remove();
     renderer.dispose();
+    ui.scan.hide();
     ui.onEnd();
   });
 
