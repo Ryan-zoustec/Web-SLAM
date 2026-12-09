@@ -11,22 +11,33 @@ import { GpuKlt } from './gpu-klt.js';
 let alva = null;
 let gpu = null; // WebGPU 光流（金字塔 KLT）；沒有就用核心裡的 CPU 版
 let pendingDepthInit = null; // 主程式送來的深度初始化資料，在下一幀處理前套用
+let pendingRescale = null; // 尺度校正倍率，在下一幀處理前套用
 let core = 'legacy';
+let simd = false;
 let width = 0;
 let height = 0;
 let octx = null; // 把 ImageBitmap 轉成像素用的 OffscreenCanvas
 
 async function loadCore(prefer) {
-  if (prefer !== 'legacy') {
+  // 依序嘗試：SIMD 版（?simd）→ 陀螺儀版 → 原版。舊瀏覽器不支援 WebAssembly SIMD 時會自動往下退
+  const order =
+    prefer === 'legacy'
+      ? [['../vendor/alvaar/alva_ar.js', 'legacy']]
+      : [
+          ...(prefer === 'sensors-simd' ? [['../vendor/alvaar-sensors-simd/alva_ar.js', 'sensors']] : []),
+          ['../vendor/alvaar-sensors/alva_ar.js', 'sensors'],
+          ['../vendor/alvaar/alva_ar.js', 'legacy'],
+        ];
+  let lastErr = null;
+  for (const [path, name] of order) {
     try {
-      const mod = await import('../vendor/alvaar-sensors/alva_ar.js');
-      return { AlvaAR: mod.AlvaAR, core: 'sensors' };
-    } catch {
-      /* 還沒有修改版核心，用原版 */
+      const mod = await import(path);
+      return { AlvaAR: mod.AlvaAR, core: name, simd: path.includes('simd') };
+    } catch (err) {
+      lastErr = err;
     }
   }
-  const mod = await import('../vendor/alvaar/alva_ar.js');
-  return { AlvaAR: mod.AlvaAR, core: 'legacy' };
+  throw lastErr;
 }
 
 self.onmessage = async (e) => {
@@ -36,9 +47,18 @@ self.onmessage = async (e) => {
     try {
       width = m.width;
       height = m.height;
-      const loaded = await loadCore(m.core);
+      let loaded = await loadCore(m.core);
       core = loaded.core;
-      alva = await loaded.AlvaAR.Initialize(m.width, m.height, m.fov);
+      try {
+        alva = await loaded.AlvaAR.Initialize(m.width, m.height, m.fov);
+      } catch (err) {
+        // SIMD 版在不支援的瀏覽器上會在這裡（編譯 WebAssembly 時）失敗：改用一般版
+        if (!loaded.simd) throw err;
+        loaded = await loadCore('sensors');
+        core = loaded.core;
+        alva = await loaded.AlvaAR.Initialize(m.width, m.height, m.fov);
+      }
+      simd = !!loaded.simd;
       if (core === 'sensors' && typeof alva.findCameraPoseWithSensors !== 'function') core = 'legacy';
       // WebGPU 光流：需要修改版核心的「分段處理」介面
       if (m.gpu !== false && core === 'sensors' && typeof alva.beginFrameExternal === 'function') {
@@ -46,7 +66,8 @@ self.onmessage = async (e) => {
       }
       const { fx, fy, cx, cy } = alva.intrinsics;
       const depthInit = core === 'sensors' && typeof alva.initFromDepth === 'function';
-      self.postMessage({ type: 'ready', intrinsics: { fx, fy, cx, cy }, core, gpu: !!gpu, depthInit });
+      const rescale = core === 'sensors' && typeof alva.system.rescaleMap === 'function';
+      self.postMessage({ type: 'ready', intrinsics: { fx, fy, cx, cy }, core, gpu: !!gpu, depthInit, rescale, simd });
     } catch (err) {
       self.postMessage({ type: 'error', message: String((err && err.message) || err) });
     }
@@ -63,6 +84,11 @@ self.onmessage = async (e) => {
     if (pendingDepthInit) {
       depthInitUsed = alva.initFromDepth(pendingDepthInit);
       pendingDepthInit = null;
+    }
+    let rescaled = 0;
+    if (pendingRescale && typeof alva.system.rescaleMap === 'function') {
+      if (alva.system.rescaleMap(pendingRescale)) rescaled = pendingRescale;
+      pendingRescale = null;
     }
 
     let pixels;
@@ -123,7 +149,7 @@ self.onmessage = async (e) => {
     // 初始化中、主程式要做深度初始化：附上這一幀的特徵點（編號＋像素位置）
     const keypoints = m.wantKeypoints && status === 3 && typeof alva.getFrameKeypoints === 'function' ? Array.from(alva.getFrameKeypoints()) : null;
 
-    const reply = { type: 'result', status, pose, plane, planeRequest: m.findPlane, points, ms: performance.now() - t0, gpuMs, keypoints, depthInitUsed };
+    const reply = { type: 'result', status, pose, plane, planeRequest: m.findPlane, points, ms: performance.now() - t0, gpuMs, keypoints, depthInitUsed, rescaled };
     if (m.buffer) {
       reply.buffer = m.buffer;
       self.postMessage(reply, [m.buffer]);
@@ -136,6 +162,11 @@ self.onmessage = async (e) => {
   if (m.type === 'reset') {
     alva.reset();
     pendingDepthInit = null;
+    pendingRescale = null;
+  }
+
+  if (m.type === 'rescale') {
+    pendingRescale = m.s;
   }
 
   if (m.type === 'initFromDepth') {

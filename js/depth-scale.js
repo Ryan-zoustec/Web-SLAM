@@ -40,7 +40,9 @@ export class DepthScale {
   // 新地圖（追蹤重建）尺度不同，要重新估
   reset() {
     this.ratios = [];
+    this.batches = 0; // 這段時間內成功的深度請求數（不同畫面）
     this.scale = null; // 公尺 / SLAM 單位
+    this.epoch = (this.epoch || 0) + 1; // 地圖尺度改變後，還在路上的舊量測要丟掉
   }
 
   // 現在該不該拍一張（在送畫面給 SLAM 的同時呼叫，確保畫面與姿態是同一幀）
@@ -74,6 +76,7 @@ export class DepthScale {
     if (!pts.length) return;
 
     this.busy = true;
+    const epoch = this.epoch;
     const t0 = performance.now();
     try {
       const blob = await new Promise((res) => this.canvas.toBlob(res, 'image/jpeg', 0.8));
@@ -88,6 +91,8 @@ export class DepthScale {
       this.lastMs = data.ms;
       this.lastRoundTrip = performance.now() - t0;
       this.error = null;
+      if (epoch !== this.epoch) return; // 量測期間地圖被縮放或重建過
+      this.batches++;
       data.depths.forEach((m, i) => {
         if (typeof m === 'number' && m > 0.05 && m < 20) this.ratios.push(m / pts[i].slamDepth);
       });

@@ -203,6 +203,9 @@ export async function startSlam(ui, opts = {}) {
   let core = 'legacy'; // 'sensors'：本專案修改過的 AlvaAR（陀螺儀輔助）；'legacy'：原版
   let gpuFlow = false; // 光流在 WebGPU 上算
   let canDepthInit = false; // 核心支援深度初始化
+  let canRescale = false; // 核心支援整張地圖縮放（持續尺度校正）
+  let simdCore = false;
+  const scaleFix = { pending: false, last: 0, count: 0, lastS: 1, converged: false };
   const depthInit = { busy: false, lastTry: 0, points: 0 };
   let gpuMs = 0;
   let lastSentImuQ = null; // 上一張送出畫面時的陀螺儀姿態（算兩幀之間的轉動量）
@@ -266,6 +269,9 @@ export async function startSlam(ui, opts = {}) {
           core = e.data.core || 'legacy';
           gpuFlow = !!e.data.gpu;
           canDepthInit = !!e.data.depthInit;
+          canRescale = !!e.data.rescale;
+          simdCore = !!e.data.simd;
+          debug.simd = simdCore;
           debug.gpu = gpuFlow;
           debug.core = core;
           resolve(e.data.intrinsics);
@@ -273,7 +279,7 @@ export async function startSlam(ui, opts = {}) {
         else if (e.data.type === 'error') reject(new Error(e.data.message));
       };
       worker.onerror = (e) => reject(new Error(e.message || '定位模組載入失敗'));
-      worker.postMessage({ type: 'init', width: pw, height: ph, fov, core: opts.legacy ? 'legacy' : 'sensors', gpu: opts.gpu !== false });
+      worker.postMessage({ type: 'init', width: pw, height: ph, fov, core: opts.legacy ? 'legacy' : opts.simd ? 'sensors-simd' : 'sensors', gpu: opts.gpu !== false });
     });
     focal = intrinsics.fy;
     fovParam = fov;
@@ -292,6 +298,8 @@ export async function startSlam(ui, opts = {}) {
     coverage.reset();
     calib.samples.length = 0; // 新地圖的座標系不同，舊樣本不能再配對
     depth.reset(); // 新地圖的尺度也不同
+    scaleFix.pending = false;
+    scaleFix.converged = false; // 新地圖重新收斂
     upWorld = null;
     upSide.right = upSide.wrong = 0;
     tiles.clear();
@@ -303,9 +311,10 @@ export async function startSlam(ui, opts = {}) {
     const mode = syncMode ? '同步畫面' : sensors.qReady ? '即時畫面＋陀螺儀預測' : '即時畫面';
     const fps = slamMs > 0 ? Math.min(30, 1000 / Math.max(slamMs, 33)).toFixed(0) : '–';
     ui.setBadge(
-      `${core === 'sensors' ? '陀螺儀核心' : '原版核心'}${gpuFlow ? `＋GPU 光流（${gpuMs.toFixed(1)} ms）` : ''} · ${mode} · 計算 ${slamMs.toFixed(0)} ms（約 ${fps} fps）· 中斷 ${resetCount} 次 · ${pw}×${ph} · ${vdeg}°（${calibInfo}）` +
+      `${core === 'sensors' ? (simdCore ? '陀螺儀核心（SIMD）' : '陀螺儀核心') : '原版核心'}${gpuFlow ? `＋GPU 光流（${gpuMs.toFixed(1)} ms）` : ''} · ${mode} · 計算 ${slamMs.toFixed(0)} ms（約 ${fps} fps）· 中斷 ${resetCount} 次 · ${pw}×${ph} · ${vdeg}°（${calibInfo}）` +
         (useBitmap ? ' · 快速取像' : '') +
         (reloc.count ? ` · 接回參考 ${reloc.count} 張` : '') +
+        (scaleFix.count ? ` · 尺度校正 ${scaleFix.count} 次（上次 ×${scaleFix.lastS.toFixed(2)}）` : '') +
         depth.describe()
     );
   }
@@ -379,6 +388,15 @@ export async function startSlam(ui, opts = {}) {
 
     dotCtx.clearRect(0, 0, cw, ch);
     if (phase === 'restarting') return;
+
+    // 核心已把地圖乘上 r.rescaled：網頁端所有世界座標的東西一起縮放（相機也縮放，投影不變，畫面不會跳）
+    if (r.rescaled > 0) {
+      scaleWorld(r.rescaled);
+      scaleFix.pending = false;
+      scaleFix.count++;
+      scaleFix.lastS = r.rescaled;
+      debug.rescales = scaleFix.count;
+    }
 
     if (r.depthInitUsed > 0) {
       depthInit.points = r.depthInitUsed;
@@ -487,6 +505,23 @@ export async function startSlam(ui, opts = {}) {
         const cam = slamCam.clone(); // 這一幀的姿態（比對結果回來時相機已經移動）
         cam.updateMatrixWorld();
         reloc.match(meta.relocFrame).then((res) => onRelocResult(res, cam, meta));
+      }
+
+      // 持續尺度校正：深度量到的「公尺／單位」偏離 1 超過 3%，就把整張地圖縮放成公尺
+      // 至少來自 3 張不同畫面的量測（中位數）；差 15% 以上一次校正到位，5–15% 只校正一半（避免來回震盪），5% 內不動
+      if (canRescale && depth.scale && !scaleFix.pending && depth.batches >= 3 && depth.ratios.length >= 15 && performance.now() - scaleFix.last > 3000) {
+        const s = THREE.MathUtils.clamp(depth.scale, 0.02, 50);
+        const err = Math.abs(Math.log(s));
+        if (err > Math.log(1.05)) {
+          let apply = err > Math.log(1.15) ? s : Math.sqrt(s);
+          // 收斂過一次之後，真實的尺度漂移不會在幾秒內差好幾倍：單次最多改 ±33%，避免被 AI 深度的離群量測（反光、螢幕）帶偏
+          if (scaleFix.converged) apply = THREE.MathUtils.clamp(apply, 0.75, 1.33);
+          if (err < Math.log(1.15)) scaleFix.converged = true;
+          scaleFix.pending = true;
+          scaleFix.last = performance.now();
+          depth.reset(); // 之後的量測都以新尺度重新累積
+          worker.postMessage({ type: 'rescale', s: THREE.MathUtils.clamp(apply, 0.21, 4.9) });
+        }
       }
 
       if (meta?.depthShot && fusion.ready) {
@@ -682,6 +717,36 @@ export async function startSlam(ui, opts = {}) {
       captureReference(cam);
     }
     ui.setStatus(depth.scale ? '已放置（實際高 30 公分）。點其他位置可移動模型' : '已放置。點其他位置可移動模型');
+  }
+
+  // 整個世界（SLAM 座標）乘上 s：相機、模型、平面、方格、參考畫面位置
+  function scaleWorld(s) {
+    const mul = (v) => v && v.multiplyScalar(s);
+    mul(slamCam.position);
+    mul(camera.position);
+    mul(predictor.pos);
+    mul(predictor.vel);
+    mul(holder.position);
+    mul(anchor);
+    baseScale *= s;
+    applyModelScale();
+    for (const smp of fusion.samples) {
+      mul(smp.p);
+      mul(smp.c);
+      smp.dist *= s;
+    }
+    mul(fusion.center);
+    fusion.d *= s;
+    if (tiles.frame) {
+      mul(tiles.frame.origin);
+      tiles.frame.cell *= s;
+      tiles.dirty = true;
+      tiles.update();
+    }
+    for (const ref of reloc.refs) if (ref.epoch === mapEpoch) mul(ref.pos);
+    slamCam.updateMatrixWorld();
+    camera.updateMatrixWorld();
+    holder.updateMatrixWorld(true);
   }
 
   // 模型正前方一點（在平面上、距離 = 0.5 × 模型基準大小）
