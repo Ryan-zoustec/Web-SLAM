@@ -2,9 +2,11 @@
 // 參考畫面與地圖無關（只是照片＋放置點像素），所以 SLAM 地圖重建後仍然可用。
 
 export class Relocalizer {
-  constructor({ longSide = 480, maxRefs = 8 } = {}) {
+  constructor({ longSide = 480, maxRefs = 40, batch = 6 } = {}) {
     this.longSide = longSide;
     this.maxRefs = maxRefs;
+    this.batch = batch; // 每次比對幾張參考畫面（輪流），約 2 秒內輪完全部
+    this.rr = 0; // 輪流比對的位置
     this.worker = new Worker(new URL('./reloc-worker.js', import.meta.url)); // 一般 Worker（用 importScripts 載 jsfeat）
     this.canvas = document.createElement('canvas');
     this.ctx = this.canvas.getContext('2d', { willReadFrequently: true });
@@ -49,23 +51,44 @@ export class Relocalizer {
     this.worker.postMessage({ type: 'clear' });
   }
 
-  // 加一張參考畫面。pointsNdc：要記住的點在畫面上的位置（-1～1），[0] = 放置點、[1] = 模型正前方一點
-  // meta：{ dir: 視線方向, epoch: 地圖編號 }。滿了就不再加（保留最早、最接近放置當下的幾張）
+  // 加一張參考畫面。pointsNdc：要記住的點在畫面上的位置（-1～1，可在畫面外），[0] = 放置點、[1] = 模型正前方一點
+  // meta：{ dir: 視線方向, pos: 相機位置, epoch: 地圖編號 }。滿了就淘汰最久沒用到的（放置當下那張永遠保留）
   addReference(frame, pointsNdc, meta) {
-    if (this.refs.length >= this.maxRefs) return null;
+    if (this.refs.length >= this.maxRefs) {
+      let victim = -1;
+      for (let i = 1; i < this.refs.length; i++) {
+        const r = this.refs[i];
+        if (victim < 0 || (r.lastHit || r.created) < (this.refs[victim].lastHit || this.refs[victim].created)) victim = i;
+      }
+      if (victim > 0) {
+        const [old] = this.refs.splice(victim, 1);
+        this.worker.postMessage({ type: 'removeRef', id: old.id });
+      }
+    }
     const id = this.nextId++;
     const points = pointsNdc.map((p) => ({ x: ((p.x + 1) / 2) * frame.width, y: ((1 - p.y) / 2) * frame.height }));
-    this.refs.push({ id, ...meta, features: 0 });
+    this.refs.push({ id, ...meta, features: 0, created: performance.now(), lastHit: 0 });
     this.worker.postMessage({ type: 'addRef', id, buffer: frame.buffer, width: frame.width, height: frame.height, points }, [
       frame.buffer,
     ]);
     return id;
   }
 
-  // 是否需要在這個視角多存一張：和同一張地圖裡已有的參考畫面視線差超過 20°
-  needsMoreRefs(dir, epoch) {
-    if (!this.refs.length) return true;
-    return this.refs.filter((r) => r.epoch === epoch).every((r) => r.dir.angleTo(dir) > (15 * Math.PI) / 180);
+  // 是否需要在這裡多存一張：和同一張地圖裡每一張參考畫面相比，視線差 12° 以上，或相機移動超過場景尺度的 25%
+  needsMoreRefs(dir, pos, epoch, scale) {
+    const same = this.refs.filter((r) => r.epoch === epoch);
+    if (!same.length) return true;
+    return same.every((r) => r.dir.angleTo(dir) > (12 * Math.PI) / 180 || (r.pos && pos && r.pos.distanceTo(pos) > 0.25 * scale));
+  }
+
+  // 這次要比對哪幾張：最近成功過的優先，其餘輪流
+  pickBatch() {
+    const hits = this.refs.filter((r) => r.lastHit).sort((a, b) => b.lastHit - a.lastHit).slice(0, 2);
+    const rest = this.refs.filter((r) => !hits.includes(r));
+    const pick = [...hits];
+    for (let i = 0; i < rest.length && pick.length < this.batch; i++) pick.push(rest[(this.rr + i) % rest.length]);
+    this.rr = rest.length ? (this.rr + this.batch) % rest.length : 0;
+    return pick.map((r) => r.id);
   }
 
   due(now) {
@@ -82,6 +105,8 @@ export class Relocalizer {
         this.busy = false;
         this.lastResult = m;
         if (m.type !== 'matchResult' || !m.found) return resolve({ found: false, ...m });
+        const hit = this.refs.find((r) => r.id === m.refId);
+        if (hit) hit.lastHit = performance.now();
         resolve({
           found: true,
           points: m.points.map((p) => ({ x: (p.x / frame.width) * 2 - 1, y: 1 - (p.y / frame.height) * 2 })),
@@ -91,7 +116,7 @@ export class Relocalizer {
           ms: m.ms,
         });
       });
-      this.worker.postMessage({ type: 'match', reqId, buffer: frame.buffer, width: frame.width, height: frame.height }, [
+      this.worker.postMessage({ type: 'match', reqId, ids: this.pickBatch(), buffer: frame.buffer, width: frame.width, height: frame.height }, [
         frame.buffer,
       ]);
     });

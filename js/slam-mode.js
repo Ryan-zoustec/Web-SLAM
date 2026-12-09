@@ -302,6 +302,7 @@ export async function startSlam(ui, opts = {}) {
     ui.setBadge(
       `${core === 'sensors' ? '陀螺儀核心' : '原版核心'}${gpuFlow ? `＋GPU 光流（${gpuMs.toFixed(1)} ms）` : ''} · ${mode} · 計算 ${slamMs.toFixed(0)} ms（約 ${fps} fps）· 中斷 ${resetCount} 次 · ${pw}×${ph} · ${vdeg}°（${calibInfo}）` +
         (useBitmap ? ' · 快速取像' : '') +
+        (reloc.count ? ` · 接回參考 ${reloc.count} 張` : '') +
         depth.describe()
     );
   }
@@ -650,14 +651,17 @@ export async function startSlam(ui, opts = {}) {
     return holder.position.clone().addScaledVector(dir, 0.5 * baseScale);
   }
 
-  // 拍一張參考畫面：記下放置點與正前方點在畫面上的位置
+  // 拍一張參考畫面：記下放置點與正前方點在畫面上的位置。
+  // 放置點不必在畫面裡：只要畫面拍到同一個平面，單應性就能推算畫面外的點（限制在畫面範圍 3 倍內）
   function captureReference(cam) {
-    if (!fusion.ready) return;
+    if (!fusion.ready) return false;
     cam.updateMatrixWorld();
-    const pts = [holder.position.clone(), forwardPoint()].map((p) => p.project(cam));
-    if (pts.some((p) => Math.abs(p.x) > 0.95 || Math.abs(p.y) > 0.95 || p.z > 1)) return; // 不在畫面內
     const dir = new THREE.Vector3(0, 0, -1).applyQuaternion(cam.quaternion);
-    reloc.addReference(reloc.grab(video, crop), pts, { dir, epoch: mapEpoch });
+    if (dir.dot(fusion.normal) > -0.25) return false; // 幾乎沒看著平面（平視、看牆）的畫面，平面特徵太少
+    const pts = [holder.position.clone(), forwardPoint()].map((p) => p.project(cam));
+    if (pts.some((p) => Math.abs(p.x) > 3 || Math.abs(p.y) > 3 || p.z > 1)) return false; // 太遠或在相機後方
+    reloc.addReference(reloc.grab(video, crop), pts, { dir, pos: cam.position.clone(), epoch: mapEpoch });
+    return true;
   }
 
   // 重新定位比對結果：兩個點投到新地圖的平面 → 位置、朝向、大小都還原
@@ -713,11 +717,12 @@ export async function startSlam(ui, opts = {}) {
       } else reticle.visible = false;
     }
 
-    // 從不同角度多存幾張參考畫面（最多 6 張），重新定位時不論從哪個方向看都比較容易比對到
-    if (phase === 'placed' && tracking && !lost && now - lastRefCheck > 1000 && reloc.count < reloc.maxRefs) {
+    // 持續追蹤時，從各種角度、各個位置一直累積參考畫面（最多 40 張，滿了淘汰最久沒用到的）。
+    // 追丟後任何一張比對成功就能接回，不論使用者當時從哪個方向看。
+    if (phase === 'placed' && tracking && !lost && now - lastRefCheck > 500) {
       lastRefCheck = now;
       const dir = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion);
-      if (reloc.needsMoreRefs(dir, mapEpoch)) captureReference(camera);
+      if (reloc.needsMoreRefs(dir, camera.position, mapEpoch, sceneScale())) captureReference(camera);
     }
 
     if (phase === 'placed' && depth.scale) {

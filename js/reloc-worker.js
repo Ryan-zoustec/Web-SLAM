@@ -159,6 +159,11 @@ function findHomography(from, to) {
 self.onmessage = (e) => {
   const m = e.data;
   try {
+    if (m.type === 'removeRef') {
+      refs.delete(m.id);
+      return;
+    }
+
     if (m.type === 'clear') {
       refs.clear();
       return;
@@ -177,7 +182,9 @@ self.onmessage = (e) => {
       const gray = toGray(new Uint8ClampedArray(m.buffer), m.width, m.height);
       const q = detectDescribe(gray, 1);
       let best = null;
-      for (const [id, ref] of refs) {
+      // 只比對指定的參考畫面（主程式輪流送不同批次，避免一次比 40 張太慢）
+      const list = m.ids ? m.ids.map((id) => [id, refs.get(id)]).filter((x) => x[1]) : [...refs];
+      for (const [id, ref] of list) {
         const { from, to } = matchRef(q, ref);
         const r = findHomography(from, to);
         if (!r) continue;
@@ -188,7 +195,8 @@ self.onmessage = (e) => {
         const ay = applyH(r.H, p0.x, p0.y + 1);
         const det = (ax.x - a.x) * (ay.y - a.y) - (ax.y - a.y) * (ay.x - a.x);
         const localScale = Math.sqrt(Math.abs(det));
-        const inside = a.x >= 0 && a.y >= 0 && a.x < m.width && a.y < m.height;
+        // 放置點可以在畫面外（只要拍到同一個平面，單應性就能推算），但不能離太遠
+        const inside = a.x >= -m.width && a.y >= -m.height && a.x < 2 * m.width && a.y < 2 * m.height;
         if (!inside || !(localScale > 0.25 && localScale < 4) || det <= 0) continue;
         if (!best || r.inliers > best.inliers) {
           best = { refId: id, points: ref.points.map((p) => applyH(r.H, p.x, p.y)), inliers: r.inliers, matches: r.matches, localScale };
