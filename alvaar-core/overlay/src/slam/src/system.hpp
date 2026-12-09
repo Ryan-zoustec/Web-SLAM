@@ -3,6 +3,7 @@
 #include <memory>
 #include <vector>
 #include <queue>
+#include <random>
 #include <opencv2/core.hpp>
 #include <opencv2/highgui.hpp>
 #include <Eigen/Core>
@@ -41,6 +42,13 @@ public:
     // [Web-SLAM] testing: force the relocalizing state
     void forceLost();
 
+    // Web-SLAM: frame time from the caller (ms, e.g. video frame time) instead of the wall clock when processed.
+    // The motion model divides by the time between frames; using processing time adds noise and makes test runs irreproducible.
+    void setFrameTime(double ms);
+
+    // Web-SLAM: fixed random seeds (RANSAC, plane sampling) so a test video gives the same result every run
+    void setDeterministic(bool on);
+
     // [Web-SLAM] GPU optical flow (WebGPU in JS): frame processing in two calls.
     // beginFrameExternal: returns n >= 0 points to track, written to requestPtr as float[n*5]
     //   = [prevX, prevY, priorX, priorY, is3d]; or a negative status (-1..-4) when the frame
@@ -67,6 +75,11 @@ public:
     int getFramePoints(int pointsPtr);
 
 private:
+    double frameTimeMs_ = -1.0;
+    bool deterministic_ = false;
+    std::mt19937 planeRng_{12345};
+    double frameTime() const;
+
     cv::Mat processPlane(std::vector<Eigen::Vector3d> mapPoints, Sophus::SE3d Twc, int numIterations = 50);
 
     int processCameraPose(cv::Mat &image, double timestamp);

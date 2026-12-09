@@ -206,6 +206,9 @@ export async function startSlam(ui, opts = {}) {
   let running = true;
   let slamMs = 0;
   let pendingMeta = null;
+  // 逐格模式（測試影片）與時鐘：逐格時所有「隔多久做一次」的判斷都用影片時間，結果才可重現
+  const stepMode = !!(opts.step && opts.videoUrl);
+  const clock = () => (stepMode ? video.currentTime * 1000 : performance.now());
   let recalibrated = false;
   let upWorld = null; // 重力「上」方向（SLAM 世界座標，隨時間平均）
   let upFlip = false; // 感測器正負號被判斷反了時設為 true
@@ -241,6 +244,7 @@ export async function startSlam(ui, opts = {}) {
   let lostSince = 0;
   // 重新定位：放置時拍下參考畫面（放置點＋模型正前方一點），地圖重建後用平面單應性找回位置、朝向、大小
   const reloc = new Relocalizer();
+  reloc.now = clock;
   let mapEpoch = 0; // 每次 AlvaAR 重建地圖 +1（不同地圖的座標不能比較）
   let recoverStart = 0;
   let lastRefCheck = 0;
@@ -302,7 +306,7 @@ export async function startSlam(ui, opts = {}) {
         else if (e.data.type === 'error') reject(new Error(e.data.message));
       };
       worker.onerror = (e) => reject(new Error(e.message || '定位模組載入失敗'));
-      worker.postMessage({ type: 'init', width: pw, height: ph, fov, core: opts.legacy ? 'legacy' : opts.simd ? 'sensors-simd' : 'sensors', gpu: opts.gpu !== false });
+      worker.postMessage({ type: 'init', width: pw, height: ph, fov, core: opts.legacy ? 'legacy' : opts.simd ? 'sensors-simd' : 'sensors', gpu: opts.gpu !== false, deterministic: !!(opts.step && opts.videoUrl) });
     });
     focal = intrinsics.fy;
     fovParam = fov;
@@ -484,7 +488,11 @@ export async function startSlam(ui, opts = {}) {
       slamCam.updateMatrixWorld();
       measureFrame(meta, true);
       if (meta?.refShot && phase === 'placed') captureReference(slamCam, meta.refShot.trusted, meta.refShot.frame);
-      lastTrackT = performance.now();
+      if (stepMode) {
+        anchorFix.step(clock());
+        checkReferences(clock(), slamCam);
+      }
+      lastTrackT = clock();
       if (!coasting) predictor.update(slamCam.position, slamCam.quaternion, meta?.imuQ, meta?.t0 ?? performance.now(), sceneScale());
 
       if (phase === 'init') {
@@ -493,7 +501,7 @@ export async function startSlam(ui, opts = {}) {
         if (pendingReplace) {
           // 追蹤中斷後自動復原：不用重新掃描，找到平面就把模型放回原來在畫面上的位置
           phase = 'recover';
-          recoverStart = performance.now();
+          recoverStart = clock();
           ui.setStatus(reloc.count ? '追蹤已重建，比對放置點畫面中…' : '追蹤已重建，正在找回平面…');
         } else {
           phase = 'scan';
@@ -535,7 +543,7 @@ export async function startSlam(ui, opts = {}) {
         }
         fusion.add(p, upWorld, slamCam.position);
         // 備用：沒有參考畫面、或比對了 8 秒還找不到 → 用「模型此刻在畫面上的位置」放回
-        if (phase === 'recover' && fusion.ready && (reloc.count === 0 || performance.now() - recoverStart > RELOC_FALLBACK_MS)) {
+        if (phase === 'recover' && fusion.ready && (reloc.count === 0 || clock() - recoverStart > RELOC_FALLBACK_MS)) {
           const ndc = holder.position.clone().project(camera);
           const at = coasting
             ? new THREE.Vector2(THREE.MathUtils.clamp(ndc.x, -0.9, 0.9), THREE.MathUtils.clamp(ndc.y, -0.9, 0.9))
@@ -564,7 +572,7 @@ export async function startSlam(ui, opts = {}) {
       // 第一次（尚未收斂）：3 張畫面的中位數，一次校正到位。
       // 收斂之後：單張 AI 深度的雜訊有 ±30%，用幾秒的量測就大幅校正會讓整個世界忽大忽小（看起來就是模型前後亂跑）。
       // 所以改成用最近 60 筆量測（約 8–10 張畫面）的中位數，偏差超過 8% 才動，而且每次最多只改 4%、間隔至少 6 秒，慢慢追。
-      const sinceFix = performance.now() - scaleFix.last;
+      const sinceFix = clock() - scaleFix.last;
       if (canRescale && depth.scale && !scaleFix.pending) {
         const s = THREE.MathUtils.clamp(depth.scale, 0.02, 50);
         const err = Math.abs(Math.log(s));
@@ -579,7 +587,7 @@ export async function startSlam(ui, opts = {}) {
         }
         if (apply) {
           scaleFix.pending = true;
-          scaleFix.last = performance.now();
+          scaleFix.last = clock();
           worker.postMessage({ type: 'rescale', s: THREE.MathUtils.clamp(apply, 0.21, 4.9) });
         }
       }
@@ -603,7 +611,7 @@ export async function startSlam(ui, opts = {}) {
       if (r.status === STATUS_RELOCALIZING) {
         if (!relocalizing) {
           relocalizing = true;
-          relocalizeStart = performance.now();
+          relocalizeStart = clock();
         }
         ui.setStatus('追蹤遺失：地圖保留中，回到剛才看過的地方就會接回');
       } else if (r.status === STATUS_RESET) {
@@ -683,6 +691,7 @@ export async function startSlam(ui, opts = {}) {
     }
     lastVideoTime = video.currentTime;
     const t0 = performance.now();
+    const tc = clock();
     // 同步模式：同一瞬間另存一張顯示用的高解析畫面
     if (syncMode) pendingCtx.drawImage(video, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, pendingCanvas.width, pendingCanvas.height);
     frameCount++;
@@ -691,23 +700,25 @@ export async function startSlam(ui, opts = {}) {
     const findPlane = tracking && frameCount % every === 0;
     // 深度 API：與這張 SLAM 畫面同一瞬間拍下，結果回來時用這一幀的姿態比對
     let depthShot = false;
-    if (tracking && fusion.ready && depth.due(t0)) {
-      depth.capture(video, crop);
+    if (tracking && fusion.ready && depth.due(tc)) {
+      depth.capture(video, crop, tc);
       depthShot = true;
     }
     // 重新定位：地圖重建後，與這張 SLAM 畫面同一瞬間拍下，拿去和參考畫面比對
     const relocFrame =
-      (phase === 'recover' && tracking && fusion.ready && reloc.due(t0)) || anchorCheckDue(t0) ? reloc.grab(video, crop) : null;
+      (phase === 'recover' && tracking && fusion.ready && reloc.due(tc)) || anchorCheckDue(tc) ? reloc.grab(video, crop) : null;
     // 深度初始化：初始化階段每 0.5 秒拍一張，核心處理完這一幀時順便回傳它的特徵點
     const wantDepthInit =
-      canDepthInit && depth.enabled && phase === 'init' && !tracking && !depthInit.busy && t0 - depthInit.lastTry > 500;
+      canDepthInit && depth.enabled && phase === 'init' && !tracking && !depthInit.busy && tc - depthInit.lastTry > 500;
     const depthInitShot = wantDepthInit ? depth.captureInit(video, crop) : null;
-    if (wantDepthInit) depthInit.lastTry = t0;
+    if (wantDepthInit) depthInit.lastTry = tc;
     const refShot = refWanted && phase === 'placed' ? { frame: reloc.grab(video, crop), trusted: refWanted.trusted } : null;
     if (refShot) refWanted = null;
     pendingMeta = { imuQ: sensors.qReady ? sensors.q.clone() : null, t0, synced: syncMode, depthShot, relocFrame, depthInitShot, refShot, vt: video.currentTime };
     busy = true;
-    const msg = { type: 'frame', findPlane, iterations: 120, wantPoints: phase === 'scan', sensors: sensorPacket(), wantKeypoints: !!depthInitShot };
+    // 畫格時間：測試影片用影片時間；相機用送出這張畫面的時間（都比核心自己在處理當下讀時鐘準）
+    const frameTime = opts.videoUrl ? video.currentTime * 1000 : t0;
+    const msg = { type: 'frame', findPlane, iterations: 120, wantPoints: phase === 'scan', sensors: sensorPacket(), wantKeypoints: !!depthInitShot, frameTime };
 
     if (useBitmap) {
       // 快速路徑：瀏覽器在背景裁切、縮小成處理用的尺寸，Worker 裡再讀像素（主執行緒不卡）
@@ -860,7 +871,7 @@ export async function startSlam(ui, opts = {}) {
       this.target = null;
       this.candidate = null;
       this.lastGood = 0;
-      this.settledAt = performance.now();
+      this.settledAt = clock();
     },
     settledRecently(now) {
       return !this.target && this.lastGood > 0 && now - this.lastGood < 800;
@@ -920,7 +931,7 @@ export async function startSlam(ui, opts = {}) {
     const f = fitFromMatch(res, cam);
     if (!f || f.pairs.length < 3) return;
     L.pairs = f.pairs.length;
-    const now = performance.now();
+    const now = clock();
     const size = baseScale * userScale;
     const t = { center: f.center, yaw: yawFor(f.center, f.yawDir), base: f.s / userScale };
     const move = holder.position.distanceTo(t.center) / size;
@@ -984,6 +995,14 @@ export async function startSlam(ui, opts = {}) {
   // 參考畫面要和姿態同一幀：沒給 frame 時只登記需求，下一張送去 SLAM 的畫面會順便拍下，
   // 結果回來後用那一幀的姿態（slamCam）投影控制點再存（否則畫面和控制點位置會差一段移動量）
   let refWanted = null;
+  // 持續追蹤時，從各種角度、各個位置一直累積參考畫面（每 0.5 秒檢查一次）
+  function checkReferences(now, cam) {
+    if (phase !== 'placed' || !tracking || now - lastRefCheck <= 500) return;
+    lastRefCheck = now;
+    const dir = new THREE.Vector3(0, 0, -1).applyQuaternion(cam.quaternion);
+    // 剛被畫面比對確認過位置（且已平滑到位）時拍的參考畫面才可信，可以拿來做之後的錨點校正
+    if (reloc.needsMoreRefs(dir, cam.position, mapEpoch, sceneScale())) captureReference(cam, anchorFix.settledRecently(now));
+  }
   function captureReference(cam, trusted = false, frame = null) {
     if (!frame) {
       refWanted = { trusted: trusted || (refWanted && refWanted.trusted) };
@@ -1114,16 +1133,11 @@ export async function startSlam(ui, opts = {}) {
       } else reticle.visible = false;
     }
 
-    anchorFix.step(now);
+    if (!stepMode) anchorFix.step(now);
 
     // 持續追蹤時，從各種角度、各個位置一直累積參考畫面（最多 40 張，滿了淘汰最久沒用到的）。
     // 追丟後任何一張比對成功就能接回，不論使用者當時從哪個方向看。
-    if (phase === 'placed' && tracking && !lost && now - lastRefCheck > 500) {
-      lastRefCheck = now;
-      const dir = new THREE.Vector3(0, 0, -1).applyQuaternion(camera.quaternion);
-      // 剛被畫面比對確認過位置（且已平滑到位）時拍的參考畫面才可信，可以拿來做之後的錨點校正
-      if (reloc.needsMoreRefs(dir, camera.position, mapEpoch, sceneScale())) captureReference(camera, anchorFix.settledRecently(now));
-    }
+    if (!stepMode) checkReferences(now, camera);
 
     if (phase === 'placed' && depth.scale && model.kind === 'robot') {
       // 真實尺度估出來（或變得更準）後，模型大小平滑地調整成 30 公分
@@ -1220,11 +1234,11 @@ export async function startSlam(ui, opts = {}) {
   // 另外保留約 30 fps 的計時器當備援（畫面掉幀或背景分頁時通知可能變慢）
   // 逐格模式（?step，測試影片用）：影片暫停，每一格處理完才跳下一格（約 30 fps 影片的每一格）。
   // 結果和電腦快慢、播放時機無關，同一支影片每次跑出來都一樣，才能比較不同設定。
-  const stepMode = !!(opts.step && opts.videoUrl);
   let lastStep = 0;
   let stepIdx = -1;
   function stepNext() {
-    if (!running || busy || video.seeking) return;
+    // 等非同步的比對／深度做完才跳下一格（否則結果落在哪一格取決於電腦快慢）
+    if (!running || busy || video.seeking || reloc.busy || depth.busy || depthInit.busy) return;
     lastStep = performance.now();
     stepIdx++;
     let t = (stepIdx + 0.5) / 30; // 用畫格編號算時間（每次都落在同一批畫格上）

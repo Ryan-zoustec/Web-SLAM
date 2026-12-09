@@ -1,4 +1,5 @@
 #include "system.hpp"
+#include "multi_view_geometry.hpp"
 #include <memory>
 #include <iostream>
 #include <random>
@@ -84,7 +85,7 @@ int System::findCameraPoseWithIMU(int imageRGBADataPtr, int imuDataPtr, int pose
         Eigen::Vector3d acc(imuData[i + 4], imuData[i + 5], imuData[i + 6]);
     }
 
-    uint64_t timestamp = duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+    uint64_t timestamp = (uint64_t) frameTime();
 
     int status = processCameraPose(image, timestamp);
 
@@ -107,6 +108,25 @@ int System::findCameraPoseWithIMU(int imageRGBADataPtr, int imuDataPtr, int pose
     return 1;
 }
 
+double System::frameTime() const
+{
+    if (frameTimeMs_ >= 0.0) return frameTimeMs_;
+    return (double) std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+}
+
+void System::setFrameTime(double ms)
+{
+    frameTimeMs_ = ms;
+}
+
+void System::setDeterministic(bool on)
+{
+    deterministic_ = on;
+    MultiViewGeometry::deterministic = on;
+    planeRng_.seed(12345);
+    cv::theRNG().state = 0xffffffff;
+}
+
 int System::findCameraPose(int imageRGBADataPtr, int posePtr)
 {
     auto *imageData = reinterpret_cast<uint8_t *>(imageRGBADataPtr);
@@ -115,7 +135,7 @@ int System::findCameraPose(int imageRGBADataPtr, int posePtr)
     cv::Mat image = cv::Mat(state_->imgHeight_, state_->imgWidth_, CV_8UC4, imageData);
     cv::cvtColor(image, image, cv::COLOR_RGBA2GRAY);
 
-    uint64_t timestamp = duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+    uint64_t timestamp = (uint64_t) frameTime();
 
     int status = processCameraPose(image, timestamp);
 
@@ -307,7 +327,7 @@ int System::beginFrameExternal(int imageRGBADataPtr, int sensorDataPtr, int requ
     cv::cvtColor(rgba, gray, cv::COLOR_RGBA2GRAY);
     extImage_ = gray;
 
-    const double timestamp = (double) std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+    const double timestamp = frameTime();
 
     currFrame_->id_++;
     currFrame_->timestamp_ = timestamp;
@@ -430,7 +450,7 @@ cv::Mat System::processPlane(std::vector<Eigen::Vector3d> mapPoints, Sophus::SE3
     const Eigen::Vector3d upW = hasUp ? visualFrontend_->upWorld() : Eigen::Vector3d::Zero();
     const double cosMaxTilt = std::cos(12.0 * 3.14159265358979323846 / 180.0);
 
-    std::mt19937 rng{std::random_device{}()};
+    std::mt19937 rng{deterministic_ ? planeRng_() : std::random_device{}()};
     std::uniform_int_distribution<long> pick(0, numMapPoints - 1);
 
     const long k = std::min<long>(numMapPoints - 1, std::max<long>((long) (0.2 * numMapPoints), 20));

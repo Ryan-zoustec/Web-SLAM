@@ -17,6 +17,7 @@ export class Relocalizer {
     this.pending = new Map();
     this.reqId = 0;
     this.lastResult = null;
+    this.now = () => performance.now(); // 逐格測試時換成影片時間
     this.worker.onmessage = (e) => {
       const m = e.data;
       if (m.type === 'refAdded') {
@@ -67,7 +68,7 @@ export class Relocalizer {
     }
     const id = this.nextId++;
     const points = pointsNdc.map((p) => ({ x: ((p.x + 1) / 2) * frame.width, y: ((1 - p.y) / 2) * frame.height }));
-    this.refs.push({ id, ...meta, features: 0, created: performance.now(), lastHit: 0 });
+    this.refs.push({ id, ...meta, features: 0, created: this.now(), lastHit: 0 });
     this.worker.postMessage({ type: 'addRef', id, buffer: frame.buffer, width: frame.width, height: frame.height, points }, [
       frame.buffer,
     ]);
@@ -107,7 +108,7 @@ export class Relocalizer {
   // 比對：回傳 { found, points: [ndc...], localScale, ref, inliers }。ids 不給就輪流比對全部
   match(frame, ids = null) {
     this.busy = true;
-    this.lastTry = performance.now();
+    this.lastTry = this.now();
     const reqId = ++this.reqId;
     return new Promise((resolve) => {
       this.pending.set(reqId, (m) => {
@@ -115,7 +116,7 @@ export class Relocalizer {
         this.lastResult = m;
         if (m.type !== 'matchResult' || !m.found) return resolve({ found: false, ...m });
         const hit = this.refs.find((r) => r.id === m.refId);
-        if (hit) hit.lastHit = performance.now();
+        if (hit) hit.lastHit = this.now();
         resolve({
           found: true,
           points: m.points.map((p) => ({ x: (p.x / frame.width) * 2 - 1, y: 1 - (p.y / frame.height) * 2 })),

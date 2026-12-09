@@ -58,12 +58,12 @@ export class DepthScale {
   }
 
   // 拍下這一幀（裁切成與 SLAM 處理畫面相同的範圍）
-  capture(video, crop) {
+  capture(video, crop, now = performance.now()) {
     const k = this.longSide / Math.max(crop.sw, crop.sh);
     this.canvas.width = Math.round(crop.sw * k);
     this.canvas.height = Math.round(crop.sh * k);
     this.ctx.drawImage(video, crop.sx, crop.sy, crop.sw, crop.sh, 0, 0, this.canvas.width, this.canvas.height);
-    this.lastShot = performance.now();
+    this.lastShot = now;
   }
 
   // 用這一幀的 SLAM 相機與平面上的 SLAM 點送出查詢

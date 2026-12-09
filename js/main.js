@@ -10,7 +10,7 @@ import { resolveDepthUrl } from './depth-scale.js';
 const $ = (id) => document.getElementById(id);
 
 // 版本標示：手機上確認載到的是不是最新版（GitHub Pages／Safari 會快取幾分鐘）
-export const APP_VERSION = '2026-12-09 anchor-fix b6';
+export const APP_VERSION = '2026-12-09 seeded b7';
 const params = new URLSearchParams(location.search);
 
 const ui = {

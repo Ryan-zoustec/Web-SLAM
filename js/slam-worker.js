@@ -64,6 +64,8 @@ self.onmessage = async (e) => {
       if (m.gpu !== false && core === 'sensors' && typeof alva.beginFrameExternal === 'function') {
         gpu = await GpuKlt.create(m.width, m.height);
       }
+      // 測試影片逐格模式：固定核心的亂數種子（RANSAC、平面取樣），同一支影片每次結果一樣
+      if (m.deterministic && typeof alva.system.setDeterministic === 'function') alva.system.setDeterministic(true);
       const { fx, fy, cx, cy } = alva.intrinsics;
       const depthInit = core === 'sensors' && typeof alva.initFromDepth === 'function';
       const rescale = core === 'sensors' && typeof alva.system.rescaleMap === 'function';
@@ -78,6 +80,8 @@ self.onmessage = async (e) => {
 
   if (m.type === 'frame') {
     const t0 = performance.now();
+    // 畫格時間（毫秒）：核心的運動模型用兩幀的時間差推估移動，要用畫格本身的時間，不是處理當下的時間
+    if (m.frameTime != null && typeof alva.system.setFrameTime === 'function') alva.system.setFrameTime(m.frameTime);
 
     // 深度初始化：在兩幀之間套用（不能插在 GPU 光流的前後半段中間）
     let depthInitUsed = null;

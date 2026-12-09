@@ -22,5 +22,7 @@ EMSCRIPTEN_BINDINGS(Module)
         .function("getFrameKeypoints", &System::getFrameKeypoints, allow_raw_pointers())
         .function("initFromDepth", &System::initFromDepth, allow_raw_pointers())
         .function("rescaleMap", &System::rescaleMap)
+        .function("setFrameTime", &System::setFrameTime)
+        .function("setDeterministic", &System::setDeterministic)
         .function("getFramePoints", &System::getFramePoints);
 }

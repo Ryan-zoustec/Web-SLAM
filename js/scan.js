@@ -107,6 +107,15 @@ function fitPlanePCA(points) {
   return { normal: vec, major: vecs[2], centroid: m, values };
 }
 
+// 固定種子的亂數（平面擬合的隨機取樣）：讓同一支測試影片每次結果一樣；對即時使用沒有差別
+let seed = 12345;
+function rand() {
+  seed = (seed + 0x6d2b79f5) | 0;
+  let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+  t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+  return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+}
+
 export class PlaneFusion {
   constructor(maxSamples = 150) {
     this.max = maxSamples;
@@ -158,9 +167,9 @@ export class PlaneFusion {
       let best = null;
       let bestCount = 0;
       for (let it = 0; it < 80; it++) {
-        const a = S[(Math.random() * S.length) | 0].p;
-        const b = S[(Math.random() * S.length) | 0].p;
-        const cc = S[(Math.random() * S.length) | 0].p;
+        const a = S[(rand() * S.length) | 0].p;
+        const b = S[(rand() * S.length) | 0].p;
+        const cc = S[(rand() * S.length) | 0].p;
         const cand = _v.subVectors(b, a).clone().cross(cc.clone().sub(a));
         if (cand.length() < 1e-4 * scale * scale) continue; // 三點幾乎共線
         cand.normalize();
