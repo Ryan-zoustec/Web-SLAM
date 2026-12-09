@@ -17,5 +17,7 @@ EMSCRIPTEN_BINDINGS(Module)
         .function("findCameraPoseWithSensors", &System::findCameraPoseWithSensors, allow_raw_pointers())
         .function("findPlane", &System::findPlane)
         .function("forceLost", &System::forceLost)
+        .function("beginFrameExternal", &System::beginFrameExternal, allow_raw_pointers())
+        .function("endFrameExternal", &System::endFrameExternal, allow_raw_pointers())
         .function("getFramePoints", &System::getFramePoints);
 }

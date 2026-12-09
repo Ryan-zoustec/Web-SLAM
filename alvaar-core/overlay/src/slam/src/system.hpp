@@ -41,12 +41,25 @@ public:
     // [Web-SLAM] testing: force the relocalizing state
     void forceLost();
 
+    // [Web-SLAM] GPU optical flow (WebGPU in JS): frame processing in two calls.
+    // beginFrameExternal: returns n >= 0 points to track, written to requestPtr as float[n*5]
+    //   = [prevX, prevY, priorX, priorY, is3d]; or a negative status (-1..-4) when the frame
+    //   is already finished (first frame, relocalizing, ...), pose written to posePtr.
+    // endFrameExternal: resultPtr = float[n*3] = [x, y, ok]; returns status (1..4), pose to posePtr.
+    int beginFrameExternal(int imageRGBADataPtr, int sensorDataPtr, int requestPtr, int maxRequests, int posePtr);
+
+    int endFrameExternal(int resultPtr, int count, int posePtr);
+
     int getFramePoints(int pointsPtr);
 
 private:
     cv::Mat processPlane(std::vector<Eigen::Vector3d> mapPoints, Sophus::SE3d Twc, int numIterations = 50);
 
     int processCameraPose(cv::Mat &image, double timestamp);
+
+    int statusAfterFrame();
+
+    cv::Mat extImage_; // gray image of the frame between beginFrameExternal / endFrameExternal
 
     std::shared_ptr<State> state_;
     std::shared_ptr<Frame> currFrame_;

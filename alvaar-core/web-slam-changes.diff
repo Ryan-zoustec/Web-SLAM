@@ -1,14 +1,16 @@
 diff --git a/src/slam/src/embind.cpp b/src/slam/src/embind.cpp
-index 8b8c2ed..fe75946 100755
+index 8b8c2ed..61b72ec 100755
 --- a/src/slam/src/embind.cpp
 +++ b/src/slam/src/embind.cpp
-@@ -14,6 +14,8 @@ EMSCRIPTEN_BINDINGS(Module)
+@@ -14,6 +14,10 @@ EMSCRIPTEN_BINDINGS(Module)
          .function("reset", &System::reset)
          .function("findCameraPoseWithIMU", &System::findCameraPoseWithIMU, allow_raw_pointers())
          .function("findCameraPose", &System::findCameraPose, allow_raw_pointers())
 +        .function("findCameraPoseWithSensors", &System::findCameraPoseWithSensors, allow_raw_pointers())
          .function("findPlane", &System::findPlane)
 +        .function("forceLost", &System::forceLost)
++        .function("beginFrameExternal", &System::beginFrameExternal, allow_raw_pointers())
++        .function("endFrameExternal", &System::endFrameExternal, allow_raw_pointers())
          .function("getFramePoints", &System::getFramePoints);
  }
 \ No newline at end of file
@@ -35,7 +37,7 @@ index a08e840..90a56ca 100755
      float minAvgRotationParallax_ = 40.0;
  
 diff --git a/src/slam/src/system.cpp b/src/slam/src/system.cpp
-index 13be679..b89e70c 100755
+index 13be679..1294d93 100755
 --- a/src/slam/src/system.cpp
 +++ b/src/slam/src/system.cpp
 @@ -1,6 +1,10 @@
@@ -49,7 +51,7 @@ index 13be679..b89e70c 100755
  
  System::System()
  {
-@@ -120,6 +124,27 @@ int System::findCameraPose(int imageRGBADataPtr, int posePtr)
+@@ -120,6 +124,106 @@ int System::findCameraPose(int imageRGBADataPtr, int posePtr)
      return status;
  }
  
@@ -74,10 +76,89 @@ index 13be679..b89e70c 100755
 +    visualFrontend_->forceLost();
 +}
 +
++int System::statusAfterFrame()
++{
++    if (state_->slamResetRequested_)
++    {
++        reset();
++        return 2;
++    }
++
++    if (!state_->slamReadyForInit_)
++    {
++        return 3;
++    }
++
++    if (state_->slamLost_)
++    {
++        return 4;
++    }
++
++    return 1;
++}
++
++int System::beginFrameExternal(int imageRGBADataPtr, int sensorDataPtr, int requestPtr, int maxRequests, int posePtr)
++{
++    auto *imageData = reinterpret_cast<uint8_t *>(imageRGBADataPtr);
++    auto *s = reinterpret_cast<double *>(sensorDataPtr);
++    auto *req = reinterpret_cast<float *>(requestPtr);
++    auto *poseData = reinterpret_cast<float *>(posePtr);
++
++    const int flags = (int) s[0];
++    visualFrontend_->setSensorData((flags & 1) != 0, Eigen::Quaterniond(s[1], s[2], s[3], s[4]), (flags & 2) != 0, Eigen::Vector3d(s[5], s[6], s[7]));
++
++    // New gray buffer every frame (the frontend keeps the previous one as prevImage_)
++    cv::Mat rgba(state_->imgHeight_, state_->imgWidth_, CV_8UC4, imageData);
++    cv::Mat gray;
++    cv::cvtColor(rgba, gray, cv::COLOR_RGBA2GRAY);
++    extImage_ = gray;
++
++    const double timestamp = (double) std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
++
++    currFrame_->id_++;
++    currFrame_->timestamp_ = timestamp;
++
++    const int n = visualFrontend_->trackExternalBegin(extImage_, timestamp);
++
++    if (n < 0)
++    {
++        visualFrontend_->finishFrame(extImage_, visualFrontend_->extHeadKeyframe_);
++        const int status = statusAfterFrame();
++        Utils::toPoseArray(currFrame_->getTwc(), poseData);
++        return -status;
++    }
++
++    const int m = std::min(n, maxRequests);
++
++    for (int i = 0; i < m; i++)
++    {
++        req[i * 5 + 0] = visualFrontend_->extPrev_[i].x;
++        req[i * 5 + 1] = visualFrontend_->extPrev_[i].y;
++        req[i * 5 + 2] = visualFrontend_->extPrior_[i].x;
++        req[i * 5 + 3] = visualFrontend_->extPrior_[i].y;
++        req[i * 5 + 4] = visualFrontend_->extIs3d_[i] ? 1.0f : 0.0f;
++    }
++
++    return m;
++}
++
++int System::endFrameExternal(int resultPtr, int count, int posePtr)
++{
++    auto *res = reinterpret_cast<float *>(resultPtr);
++    auto *poseData = reinterpret_cast<float *>(posePtr);
++
++    const bool keyframe = visualFrontend_->trackExternalEnd(res, count);
++    visualFrontend_->finishFrame(extImage_, keyframe);
++
++    const int status = statusAfterFrame();
++    Utils::toPoseArray(currFrame_->getTwc(), poseData);
++    return status;
++}
++
  int System::findPlane(int locationPtr, int numIterations)
  {
      cv::Mat mat = processPlane(mapManager_->getCurrentFrameMapPoints(), currFrame_->getTwc(), numIterations);
-@@ -171,172 +196,158 @@ int System::processCameraPose(cv::Mat &image, double timestamp)
+@@ -171,172 +275,158 @@ int System::processCameraPose(cv::Mat &image, double timestamp)
          return 3;
      }
  
@@ -147,14 +228,14 @@ index 13be679..b89e70c 100755
 +    double bestScore = 1e30;
 +    Eigen::Vector3d bestN = Eigen::Vector3d::Zero();
 +    double bestD = 0.0;
- 
--        for (int i = 0; i < 3; i++)
++
 +    for (int it = 0; it < numIterations; it++)
 +    {
 +        const long i0 = pick(rng);
 +        const long i1 = pick(rng);
 +        const long i2 = pick(rng);
-+
+ 
+-        for (int i = 0; i < 3; i++)
 +        if (i0 == i1 || i0 == i2 || i1 == i2)
          {
 -            A.row(i).colRange(0, 3) = points[indicesPicked[i]].t();
@@ -190,10 +271,10 @@ index 13be679..b89e70c 100755
          }
  
 -        std::nth_element(dists.begin(), dists.begin() + std::max((int) (0.2 * numMapPoints), 20), dists.end());
+-
+-        const float medianDist = dists[std::max((int) (0.2 * numMapPoints), 20)];
 +        const double d = -n.dot(mapPoints[i0]);
  
--        const float medianDist = dists[std::max((int) (0.2 * numMapPoints), 20)];
--
 -        if (medianDist < bestDist)
 +        for (long i = 0; i < numMapPoints; i++)
          {
@@ -251,11 +332,11 @@ index 13be679..b89e70c 100755
 -    // Recompute plane with all points inliers
 -    cv::Mat planeCoefficientsMatrix = cv::Mat(numInliers, 4, CV_32F);
 -    planeCoefficientsMatrix.col(3) = cv::Mat::ones(numInliers, 1, CV_32F);
--
--    cv::Mat inliersOrigin = cv::Mat::zeros(3, 1, CV_32F);
 +    // Refine with PCA: normal = eigenvector of the smallest eigenvalue of the covariance
 +    Eigen::Vector3d centroid = Eigen::Vector3d::Zero();
  
+-    cv::Mat inliersOrigin = cv::Mat::zeros(3, 1, CV_32F);
+-
 -    for (int i = 0; i < numInliers; i++)
 +    for (const auto &p: inliers)
      {
@@ -266,16 +347,16 @@ index 13be679..b89e70c 100755
      }
  
 -    planeCoefficientsMatrix.resize(numInliers);
-+    centroid /= (double) inliers.size();
- 
+-
 -    cv::Mat u, w, vt;
 -    cv::SVDecomp(planeCoefficientsMatrix, w, u, vt, cv::SVD::MODIFY_A | cv::SVD::FULL_UV);
-+    Eigen::Matrix3d cov = Eigen::Matrix3d::Zero();
++    centroid /= (double) inliers.size();
  
 -    float a = vt.at<float>(3, 0);
 -    float b = vt.at<float>(3, 1);
 -    float c = vt.at<float>(3, 2);
--
++    Eigen::Matrix3d cov = Eigen::Matrix3d::Zero();
+ 
 -    inliersOrigin = inliersOrigin * (1.0f / numInliers);
 -    const float f = 1.0f / sqrt(a * a + b * b + c * c);
 +    for (const auto &p: inliers)
@@ -347,10 +428,10 @@ index 13be679..b89e70c 100755
      return planePose;
  }
 diff --git a/src/slam/src/system.hpp b/src/slam/src/system.hpp
-index 8d4a929..137e83e 100755
+index 8d4a929..0d8151e 100755
 --- a/src/slam/src/system.hpp
 +++ b/src/slam/src/system.hpp
-@@ -33,8 +33,14 @@ public:
+@@ -33,8 +33,23 @@ public:
  
      int findCameraPose(int imageRGBADataPtr, int posePtr);
  
@@ -362,11 +443,31 @@ index 8d4a929..137e83e 100755
 +    // [Web-SLAM] testing: force the relocalizing state
 +    void forceLost();
 +
++    // [Web-SLAM] GPU optical flow (WebGPU in JS): frame processing in two calls.
++    // beginFrameExternal: returns n >= 0 points to track, written to requestPtr as float[n*5]
++    //   = [prevX, prevY, priorX, priorY, is3d]; or a negative status (-1..-4) when the frame
++    //   is already finished (first frame, relocalizing, ...), pose written to posePtr.
++    // endFrameExternal: resultPtr = float[n*3] = [x, y, ok]; returns status (1..4), pose to posePtr.
++    int beginFrameExternal(int imageRGBADataPtr, int sensorDataPtr, int requestPtr, int maxRequests, int posePtr);
++
++    int endFrameExternal(int resultPtr, int count, int posePtr);
++
      int getFramePoints(int pointsPtr);
  
  private:
+@@ -42,6 +57,10 @@ private:
+ 
+     int processCameraPose(cv::Mat &image, double timestamp);
+ 
++    int statusAfterFrame();
++
++    cv::Mat extImage_; // gray image of the frame between beginFrameExternal / endFrameExternal
++
+     std::shared_ptr<State> state_;
+     std::shared_ptr<Frame> currFrame_;
+     std::shared_ptr<CameraCalibration> cameraCalibration_;
 diff --git a/src/slam/src/visual_frontend.cpp b/src/slam/src/visual_frontend.cpp
-index 1b714d2..c82e8cb 100755
+index 1b714d2..192e2c4 100755
 --- a/src/slam/src/visual_frontend.cpp
 +++ b/src/slam/src/visual_frontend.cpp
 @@ -1,6 +1,7 @@
@@ -377,7 +478,7 @@ index 1b714d2..c82e8cb 100755
  
  VisualFrontend::VisualFrontend(std::shared_ptr<State> state,
                                 std::shared_ptr<Frame> frame,
-@@ -16,6 +17,8 @@ VisualFrontend::VisualFrontend(std::shared_ptr<State> state,
+@@ -16,12 +17,32 @@ VisualFrontend::VisualFrontend(std::shared_ptr<State> state,
      cv::Size gridSize(state_->imgWidth_ / state_->claheTileSize_, state_->imgHeight_ / state_->claheTileSize_);
  
      clahe_ = cv::createCLAHE(state_->claheContrastLimit_, gridSize);
@@ -386,7 +487,134 @@ index 1b714d2..c82e8cb 100755
  }
  
  void VisualFrontend::track(cv::Mat &image, double timestamp)
-@@ -46,9 +49,59 @@ bool VisualFrontend::process(cv::Mat &image, double timestamp)
+ {
+-    bool isKeyFrameRequired = process(image, timestamp);
++    externalKlt_ = false;
++    finishFrame(image, process(image, timestamp));
++}
+ 
++bool VisualFrontend::process(cv::Mat &image, double timestamp)
++{
++    const int head = processHead(image, timestamp);
++
++    if (head != 2)
++    {
++        return head == 1;
++    }
++
++    kltTrackingFromMotionPrior();
++
++    return processTail(timestamp);
++}
++
++void VisualFrontend::finishFrame(cv::Mat &image, bool isKeyFrameRequired)
++{
+     if (isKeyFrameRequired)
+     {
+         mapManager_->createKeyframe(currImage_, image);
+@@ -34,23 +55,164 @@ void VisualFrontend::track(cv::Mat &image, double timestamp)
+     }
+ }
+ 
+-bool VisualFrontend::process(cv::Mat &image, double timestamp)
++int VisualFrontend::trackExternalBegin(cv::Mat &image, double timestamp)
++{
++    externalKlt_ = true;
++    extTimestamp_ = timestamp;
++    extIds_.clear();
++    extPrev_.clear();
++    extPrior_.clear();
++    extIs3d_.clear();
++
++    const int head = processHead(image, timestamp);
++
++    if (head != 2)
++    {
++        extHeadKeyframe_ = (head == 1);
++        return -1;
++    }
++
++    // Same requests as kltTrackingFromMotionPrior(): 3D keypoints start at their projection
++    // under the predicted (gyro-aided) pose, the others at their previous position.
++    for (const auto &it: currFrame_->mapKeypoints_)
++    {
++        const auto &keypoint = it.second;
++        cv::Point2f prior = keypoint.px_;
++        bool is3d = false;
++
++        if (state_->kltUsePrior_ && keypoint.is3d_)
++        {
++            cv::Point2f projpx = currFrame_->projWorldToImageDist(mapManager_->mapMapPoints_.at(keypoint.keypointId_)->getPoint());
++
++            if (currFrame_->isInImage(projpx))
++            {
++                prior = projpx;
++                is3d = true;
++            }
++        }
++
++        extIds_.push_back(keypoint.keypointId_);
++        extPrev_.push_back(keypoint.px_);
++        extPrior_.push_back(prior);
++        extIs3d_.push_back(is3d);
++    }
++
++    return (int) extIds_.size();
++}
++
++bool VisualFrontend::trackExternalEnd(const float *results, int count)
++{
++    // results: [x, y, ok] per requested point
++    size_t num3d = 0;
++    size_t good3d = 0;
++    const size_t n = std::min((size_t) count, extIds_.size());
++
++    for (size_t i = 0; i < n; i++)
++    {
++        const bool ok = results[i * 3 + 2] > 0.5f;
++
++        if (extIs3d_[i])
++        {
++            num3d++;
++            good3d += ok ? 1 : 0;
++        }
++
++        if (ok)
++        {
++            currFrame_->updateKeypoint(extIds_[i], cv::Point2f(results[i * 3], results[i * 3 + 1]));
++        }
++        else
++        {
++            mapManager_->removeObsFromCurrFrameById(extIds_[i]);
++        }
++    }
++
++    for (size_t i = n; i < extIds_.size(); i++)
++    {
++        mapManager_->removeObsFromCurrFrameById(extIds_[i]);
++    }
++
++    if (num3d > 0 && good3d < 0.33 * num3d)
++    {
++        // Motion prior might be quite wrong: use P3P next (as in kltTrackingFromMotionPrior)
++        p3pReq_ = true;
++    }
++
++    return processTail(extTimestamp_);
++}
++
++// [Web-SLAM] process() split in two around the KLT step, so the optical flow can run elsewhere
++// (WebGPU). Head: 1 = done, keyframe required; 0 = done, no keyframe; 2 = continue with KLT.
++int VisualFrontend::processHead(cv::Mat &image, double timestamp)
+ {
+     preprocessImage(image);
+ 
+     // Create keyframe if this is the first frame
+     if (currFrame_->id_ == 0)
+     {
+-        return true;
++        return 1;
+     }
  
      // Apply motion model to predict current frame pose
      Sophus::SE3d Twc = currFrame_->getTwc();
@@ -407,6 +635,7 @@ index 1b714d2..c82e8cb 100755
 +
      currFrame_->setTwc(Twc);
  
+-    kltTrackingFromMotionPrior();
 +    // [Web-SLAM] Lost: the map is kept. Try to relocalize against it instead of rebuilding.
 +    if (lost_)
 +    {
@@ -431,7 +660,7 @@ index 1b714d2..c82e8cb 100755
 +
 +            // Create a keyframe at the recovered pose: the mapper then re-associates the
 +            // local map points (matchingToLocalMap) and normal tracking continues.
-+            return true;
++            return 1;
 +        }
 +
 +        // Give up after ~10 s (300 frames) and rebuild the map as before
@@ -440,13 +669,18 @@ index 1b714d2..c82e8cb 100755
 +            state_->slamResetRequested_ = true;
 +        }
 +
-+        return false;
++        return 0;
 +    }
 +
-     kltTrackingFromMotionPrior();
++    return 2;
++}
  
++bool VisualFrontend::processTail(double timestamp)
++{
      if (!state_->slamReadyForInit_)
-@@ -76,6 +129,18 @@ bool VisualFrontend::process(cv::Mat &image, double timestamp)
+     {
+         if (currFrame_->numKeypoints2d_ < 50)
+@@ -76,6 +238,18 @@ bool VisualFrontend::process(cv::Mat &image, double timestamp)
      {
          bool success = computePose();
  
@@ -465,7 +699,7 @@ index 1b714d2..c82e8cb 100755
          if (!success)
          {
              if (state_->debug_)
-@@ -85,12 +150,70 @@ bool VisualFrontend::process(cv::Mat &image, double timestamp)
+@@ -85,12 +259,70 @@ bool VisualFrontend::process(cv::Mat &image, double timestamp)
  
              poseFailedCounter_++;
  
@@ -474,7 +708,7 @@ index 1b714d2..c82e8cb 100755
 +            // keyframe can re-associate local map points (matchingToLocalMap) and recover.
 +            // Translation is frozen while coasting (the last velocity would only add drift).
 +            if (hasGyroPrediction_)
-             {
++            {
 +                coastTwc_ = Sophus::SE3d(gyroPredTwc_.so3(), poseFailedCounter_ == 1 ? lastGoodTwc_.translation() : coastTwc_.translation());
 +                currFrame_->setTwc(coastTwc_);
 +            }
@@ -484,7 +718,7 @@ index 1b714d2..c82e8cb 100755
 +            const int maxFailures = gyroValid_ ? 30 : 3;
 +
 +            if (poseFailedCounter_ > maxFailures)
-+            {
+             {
 +                // [Web-SLAM] Keep the map and relocalize, if there is a map worth keeping
 +                int num3d = 0;
 +                for (const auto &it: mapManager_->mapMapPoints_)
@@ -537,7 +771,7 @@ index 1b714d2..c82e8cb 100755
  
          motionModel_.updateMotionModel(currFrame_->Twc_, timestamp);
  
-@@ -416,6 +539,163 @@ bool VisualFrontend::computePose()
+@@ -416,6 +648,163 @@ bool VisualFrontend::computePose()
      return true;
  }
  
@@ -701,7 +935,18 @@ index 1b714d2..c82e8cb 100755
  bool VisualFrontend::checkReadyForInit()
  {
      double avgComputedRotParallax = computeParallax(currFrame_->keyframeId_, false, true);
-@@ -715,8 +995,22 @@ void VisualFrontend::resetFrame()
+@@ -684,8 +1073,8 @@ void VisualFrontend::preprocessImage(cv::Mat &image)
+         currImage_ = image;
+     }
+ 
+-    // pre-building the pyramid used for KLT speed-up
+-    if (state_->kltEnabled_)
++    // pre-building the pyramid used for KLT speed-up ([Web-SLAM] not needed when KLT runs on the GPU)
++    if (state_->kltEnabled_ && !externalKlt_)
+     {
+         // If tracking from prev image, swap the pyramid
+         if (!currPyramid_.empty())
+@@ -715,8 +1104,22 @@ void VisualFrontend::resetFrame()
      currFrame_->numOccupiedCells_ = 0;
  }
  
@@ -725,13 +970,29 @@ index 1b714d2..c82e8cb 100755
      prevImage_.release();
  
 diff --git a/src/slam/src/visual_frontend.hpp b/src/slam/src/visual_frontend.hpp
-index 2103066..ce6435a 100755
+index 2103066..17197bc 100755
 --- a/src/slam/src/visual_frontend.hpp
 +++ b/src/slam/src/visual_frontend.hpp
-@@ -82,6 +82,28 @@ public:
+@@ -82,15 +82,60 @@ public:
  
      void reset();
  
++    // [Web-SLAM] External (GPU) optical flow, frame processing split in two calls:
++    //   trackExternalBegin(): preprocessing + prediction; returns the number of points to track
++    //                         (requests in extPrev_/extPrior_), or -1 when the frame is already done
++    //   trackExternalEnd():   applies tracked positions [x, y, ok]*n and finishes the frame
++    //   finishFrame():        keyframe creation / mapping (same as the end of track())
++    int trackExternalBegin(cv::Mat &image, double timestamp);
++
++    bool trackExternalEnd(const float *results, int count);
++
++    void finishFrame(cv::Mat &image, bool isKeyFrameRequired);
++
++    bool extHeadKeyframe_ = false;
++    std::vector<cv::Point2f> extPrev_;
++    std::vector<cv::Point2f> extPrior_;
++    std::vector<bool> extIs3d_;
++
 +    // [Web-SLAM] Phone sensor data for the next frame (set by System before track()).
 +    // gyroDelta: camera rotation from the previous frame to this frame, expressed in the previous
 +    //            camera frame (OpenCV camera axes: x right, y down, z forward).
@@ -757,7 +1018,13 @@ index 2103066..ce6435a 100755
  private:
      bool process(cv::Mat &image, double timestamp);
  
-@@ -91,6 +113,9 @@ private:
++    int processHead(cv::Mat &image, double timestamp);
++
++    bool processTail(double timestamp);
++
+     void preprocessImage(cv::Mat &image);
+ 
+     void kltTrackingFromMotionPrior();
  
      bool computePose();
  
@@ -767,7 +1034,7 @@ index 2103066..ce6435a 100755
      // compute parallax (in px.) between current frame and the provided keyframe
      float computeParallax(const int keyframeId, bool doUnRotate, bool doMedian);
  
-@@ -117,4 +142,22 @@ private:
+@@ -117,4 +162,27 @@ private:
  
      bool p3pReq_ = false;
      int poseFailedCounter_ = 0;
@@ -784,6 +1051,11 @@ index 2103066..ce6435a 100755
 +    Eigen::Vector3d upWorld_ = Eigen::Vector3d::Zero();
 +    int upWorldCount_ = 0;
 +
++    // [Web-SLAM] external KLT state
++    bool externalKlt_ = false;
++    double extTimestamp_ = 0.0;
++    std::vector<int> extIds_;
++
 +    // [Web-SLAM] relocalization state
 +    bool lost_ = false;
 +    int lostFrames_ = 0;
@@ -791,21 +1063,53 @@ index 2103066..ce6435a 100755
 +    std::shared_ptr<FeatureExtractor> relocExtractor_;
  };
 diff --git a/src/system.js b/src/system.js
-index 585ae9b..50b1be0 100644
+index 585ae9b..39f98ac 100644
 --- a/src/system.js
 +++ b/src/system.js
-@@ -64,6 +64,7 @@ class AlvaAR
+@@ -64,6 +64,10 @@ class AlvaAR
          this.memObj = new SharedMemory( wasm.module, wasm.module.HEAPF32, 16 );
          this.memPts = new SharedMemory( wasm.module, wasm.module.HEAPU32, 4096 );
          this.memIMU = new SharedMemory( wasm.module, wasm.module.HEAPF64, 256 );
 +        this.memSensor = new SharedMemory( wasm.module, wasm.module.HEAPF64, 8 ); // [Web-SLAM]
++        this.maxExtPoints = 2048; // [Web-SLAM] GPU optical flow
++        this.memReq = new SharedMemory( wasm.module, wasm.module.HEAPF32, this.maxExtPoints * 5 );
++        this.memRes = new SharedMemory( wasm.module, wasm.module.HEAPF32, this.maxExtPoints * 3 );
          this.memImg = new SharedMemory( wasm.module, wasm.module.HEAPU8, width * height * 4 );
  
          this.system = new wasm.module.System();
-@@ -170,6 +171,18 @@ class AlvaAR
+@@ -170,6 +174,47 @@ class AlvaAR
          return null;
      }
  
++    // [Web-SLAM] GPU optical flow, first half of a frame.
++    // Returns { done: true, status, pose } when the frame needed no tracking (first frame, relocalizing…),
++    // otherwise { done: false, count, requests } with requests = Float32Array [prevX, prevY, priorX, priorY, is3d] * count.
++    beginFrameExternal( frame, sensors )
++    {
++        this.memImg.write( frame.data );
++        this.memSensor.write( sensors );
++
++        const r = this.system.beginFrameExternal( this.memImg.heap.byteOffset, this.memSensor.heap.byteOffset, this.memReq.ptr, this.maxExtPoints, this.memCam.ptr );
++
++        if( r < 0 )
++        {
++            const status = -r;
++            return { done: true, status, pose: status === 1 ? this.memCam.read( 16 ) : null };
++        }
++
++        return { done: false, count: r, requests: this.memReq.read( r * 5 ).slice() };
++    }
++
++    // [Web-SLAM] GPU optical flow, second half. results = Float32Array [x, y, ok] * count
++    endFrameExternal( results, count )
++    {
++        this.memRes.heap.set( results.subarray( 0, count * 3 ) );
++
++        const status = this.system.endFrameExternal( this.memRes.ptr, count, this.memCam.ptr );
++
++        return { status, pose: status === 1 ? this.memCam.read( 16 ) : null };
++    }
++
 +    // [Web-SLAM] sensors = [flags, qw, qx, qy, qz, upx, upy, upz] (see System::findCameraPoseWithSensors)
 +    // Returns { status, pose } where status: 1 tracking, 2 reset, 3 initializing.
 +    findCameraPoseWithSensors( frame, sensors )

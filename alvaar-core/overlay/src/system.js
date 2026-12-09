@@ -65,6 +65,9 @@ class AlvaAR
         this.memPts = new SharedMemory( wasm.module, wasm.module.HEAPU32, 4096 );
         this.memIMU = new SharedMemory( wasm.module, wasm.module.HEAPF64, 256 );
         this.memSensor = new SharedMemory( wasm.module, wasm.module.HEAPF64, 8 ); // [Web-SLAM]
+        this.maxExtPoints = 2048; // [Web-SLAM] GPU optical flow
+        this.memReq = new SharedMemory( wasm.module, wasm.module.HEAPF32, this.maxExtPoints * 5 );
+        this.memRes = new SharedMemory( wasm.module, wasm.module.HEAPF32, this.maxExtPoints * 3 );
         this.memImg = new SharedMemory( wasm.module, wasm.module.HEAPU8, width * height * 4 );
 
         this.system = new wasm.module.System();
@@ -169,6 +172,35 @@ class AlvaAR
         }
 
         return null;
+    }
+
+    // [Web-SLAM] GPU optical flow, first half of a frame.
+    // Returns { done: true, status, pose } when the frame needed no tracking (first frame, relocalizing…),
+    // otherwise { done: false, count, requests } with requests = Float32Array [prevX, prevY, priorX, priorY, is3d] * count.
+    beginFrameExternal( frame, sensors )
+    {
+        this.memImg.write( frame.data );
+        this.memSensor.write( sensors );
+
+        const r = this.system.beginFrameExternal( this.memImg.heap.byteOffset, this.memSensor.heap.byteOffset, this.memReq.ptr, this.maxExtPoints, this.memCam.ptr );
+
+        if( r < 0 )
+        {
+            const status = -r;
+            return { done: true, status, pose: status === 1 ? this.memCam.read( 16 ) : null };
+        }
+
+        return { done: false, count: r, requests: this.memReq.read( r * 5 ).slice() };
+    }
+
+    // [Web-SLAM] GPU optical flow, second half. results = Float32Array [x, y, ok] * count
+    endFrameExternal( results, count )
+    {
+        this.memRes.heap.set( results.subarray( 0, count * 3 ) );
+
+        const status = this.system.endFrameExternal( this.memRes.ptr, count, this.memCam.ptr );
+
+        return { status, pose: status === 1 ? this.memCam.read( 16 ) : null };
     }
 
     // [Web-SLAM] sensors = [flags, qw, qx, qy, qz, upx, upy, upz] (see System::findCameraPoseWithSensors)

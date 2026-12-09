@@ -145,6 +145,85 @@ void System::forceLost()
     visualFrontend_->forceLost();
 }
 
+int System::statusAfterFrame()
+{
+    if (state_->slamResetRequested_)
+    {
+        reset();
+        return 2;
+    }
+
+    if (!state_->slamReadyForInit_)
+    {
+        return 3;
+    }
+
+    if (state_->slamLost_)
+    {
+        return 4;
+    }
+
+    return 1;
+}
+
+int System::beginFrameExternal(int imageRGBADataPtr, int sensorDataPtr, int requestPtr, int maxRequests, int posePtr)
+{
+    auto *imageData = reinterpret_cast<uint8_t *>(imageRGBADataPtr);
+    auto *s = reinterpret_cast<double *>(sensorDataPtr);
+    auto *req = reinterpret_cast<float *>(requestPtr);
+    auto *poseData = reinterpret_cast<float *>(posePtr);
+
+    const int flags = (int) s[0];
+    visualFrontend_->setSensorData((flags & 1) != 0, Eigen::Quaterniond(s[1], s[2], s[3], s[4]), (flags & 2) != 0, Eigen::Vector3d(s[5], s[6], s[7]));
+
+    // New gray buffer every frame (the frontend keeps the previous one as prevImage_)
+    cv::Mat rgba(state_->imgHeight_, state_->imgWidth_, CV_8UC4, imageData);
+    cv::Mat gray;
+    cv::cvtColor(rgba, gray, cv::COLOR_RGBA2GRAY);
+    extImage_ = gray;
+
+    const double timestamp = (double) std::chrono::duration_cast<std::chrono::milliseconds>(std::chrono::system_clock::now().time_since_epoch()).count();
+
+    currFrame_->id_++;
+    currFrame_->timestamp_ = timestamp;
+
+    const int n = visualFrontend_->trackExternalBegin(extImage_, timestamp);
+
+    if (n < 0)
+    {
+        visualFrontend_->finishFrame(extImage_, visualFrontend_->extHeadKeyframe_);
+        const int status = statusAfterFrame();
+        Utils::toPoseArray(currFrame_->getTwc(), poseData);
+        return -status;
+    }
+
+    const int m = std::min(n, maxRequests);
+
+    for (int i = 0; i < m; i++)
+    {
+        req[i * 5 + 0] = visualFrontend_->extPrev_[i].x;
+        req[i * 5 + 1] = visualFrontend_->extPrev_[i].y;
+        req[i * 5 + 2] = visualFrontend_->extPrior_[i].x;
+        req[i * 5 + 3] = visualFrontend_->extPrior_[i].y;
+        req[i * 5 + 4] = visualFrontend_->extIs3d_[i] ? 1.0f : 0.0f;
+    }
+
+    return m;
+}
+
+int System::endFrameExternal(int resultPtr, int count, int posePtr)
+{
+    auto *res = reinterpret_cast<float *>(resultPtr);
+    auto *poseData = reinterpret_cast<float *>(posePtr);
+
+    const bool keyframe = visualFrontend_->trackExternalEnd(res, count);
+    visualFrontend_->finishFrame(extImage_, keyframe);
+
+    const int status = statusAfterFrame();
+    Utils::toPoseArray(currFrame_->getTwc(), poseData);
+    return status;
+}
+
 int System::findPlane(int locationPtr, int numIterations)
 {
     cv::Mat mat = processPlane(mapManager_->getCurrentFrameMapPoints(), currFrame_->getTwc(), numIterations);

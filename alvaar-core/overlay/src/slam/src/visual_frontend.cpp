@@ -23,8 +23,26 @@ VisualFrontend::VisualFrontend(std::shared_ptr<State> state,
 
 void VisualFrontend::track(cv::Mat &image, double timestamp)
 {
-    bool isKeyFrameRequired = process(image, timestamp);
+    externalKlt_ = false;
+    finishFrame(image, process(image, timestamp));
+}
 
+bool VisualFrontend::process(cv::Mat &image, double timestamp)
+{
+    const int head = processHead(image, timestamp);
+
+    if (head != 2)
+    {
+        return head == 1;
+    }
+
+    kltTrackingFromMotionPrior();
+
+    return processTail(timestamp);
+}
+
+void VisualFrontend::finishFrame(cv::Mat &image, bool isKeyFrameRequired)
+{
     if (isKeyFrameRequired)
     {
         mapManager_->createKeyframe(currImage_, image);
@@ -37,14 +55,102 @@ void VisualFrontend::track(cv::Mat &image, double timestamp)
     }
 }
 
-bool VisualFrontend::process(cv::Mat &image, double timestamp)
+int VisualFrontend::trackExternalBegin(cv::Mat &image, double timestamp)
+{
+    externalKlt_ = true;
+    extTimestamp_ = timestamp;
+    extIds_.clear();
+    extPrev_.clear();
+    extPrior_.clear();
+    extIs3d_.clear();
+
+    const int head = processHead(image, timestamp);
+
+    if (head != 2)
+    {
+        extHeadKeyframe_ = (head == 1);
+        return -1;
+    }
+
+    // Same requests as kltTrackingFromMotionPrior(): 3D keypoints start at their projection
+    // under the predicted (gyro-aided) pose, the others at their previous position.
+    for (const auto &it: currFrame_->mapKeypoints_)
+    {
+        const auto &keypoint = it.second;
+        cv::Point2f prior = keypoint.px_;
+        bool is3d = false;
+
+        if (state_->kltUsePrior_ && keypoint.is3d_)
+        {
+            cv::Point2f projpx = currFrame_->projWorldToImageDist(mapManager_->mapMapPoints_.at(keypoint.keypointId_)->getPoint());
+
+            if (currFrame_->isInImage(projpx))
+            {
+                prior = projpx;
+                is3d = true;
+            }
+        }
+
+        extIds_.push_back(keypoint.keypointId_);
+        extPrev_.push_back(keypoint.px_);
+        extPrior_.push_back(prior);
+        extIs3d_.push_back(is3d);
+    }
+
+    return (int) extIds_.size();
+}
+
+bool VisualFrontend::trackExternalEnd(const float *results, int count)
+{
+    // results: [x, y, ok] per requested point
+    size_t num3d = 0;
+    size_t good3d = 0;
+    const size_t n = std::min((size_t) count, extIds_.size());
+
+    for (size_t i = 0; i < n; i++)
+    {
+        const bool ok = results[i * 3 + 2] > 0.5f;
+
+        if (extIs3d_[i])
+        {
+            num3d++;
+            good3d += ok ? 1 : 0;
+        }
+
+        if (ok)
+        {
+            currFrame_->updateKeypoint(extIds_[i], cv::Point2f(results[i * 3], results[i * 3 + 1]));
+        }
+        else
+        {
+            mapManager_->removeObsFromCurrFrameById(extIds_[i]);
+        }
+    }
+
+    for (size_t i = n; i < extIds_.size(); i++)
+    {
+        mapManager_->removeObsFromCurrFrameById(extIds_[i]);
+    }
+
+    if (num3d > 0 && good3d < 0.33 * num3d)
+    {
+        // Motion prior might be quite wrong: use P3P next (as in kltTrackingFromMotionPrior)
+        p3pReq_ = true;
+    }
+
+    return processTail(extTimestamp_);
+}
+
+// [Web-SLAM] process() split in two around the KLT step, so the optical flow can run elsewhere
+// (WebGPU). Head: 1 = done, keyframe required; 0 = done, no keyframe; 2 = continue with KLT.
+int VisualFrontend::processHead(cv::Mat &image, double timestamp)
 {
     preprocessImage(image);
 
     // Create keyframe if this is the first frame
     if (currFrame_->id_ == 0)
     {
-        return true;
+        return 1;
     }
 
     // Apply motion model to predict current frame pose
@@ -90,7 +196,7 @@ bool VisualFrontend::process(cv::Mat &image, double timestamp)
 
             // Create a keyframe at the recovered pose: the mapper then re-associates the
             // local map points (matchingToLocalMap) and normal tracking continues.
-            return true;
+            return 1;
         }
 
         // Give up after ~10 s (300 frames) and rebuild the map as before
@@ -99,11 +205,14 @@ bool VisualFrontend::process(cv::Mat &image, double timestamp)
             state_->slamResetRequested_ = true;
         }
 
-        return false;
+        return 0;
     }
 
-    kltTrackingFromMotionPrior();
+    return 2;
+}
 
+bool VisualFrontend::processTail(double timestamp)
+{
     if (!state_->slamReadyForInit_)
     {
         if (currFrame_->numKeypoints2d_ < 50)
@@ -964,8 +1073,8 @@ void VisualFrontend::preprocessImage(cv::Mat &image)
         currImage_ = image;
     }
 
-    // pre-building the pyramid used for KLT speed-up
-    if (state_->kltEnabled_)
+    // pre-building the pyramid used for KLT speed-up ([Web-SLAM] not needed when KLT runs on the GPU)
+    if (state_->kltEnabled_ && !externalKlt_)
     {
         // If tracking from prev image, swap the pyramid
         if (!currPyramid_.empty())

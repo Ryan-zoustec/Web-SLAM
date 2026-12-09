@@ -82,6 +82,22 @@ public:
 
     void reset();
 
+    // [Web-SLAM] External (GPU) optical flow, frame processing split in two calls:
+    //   trackExternalBegin(): preprocessing + prediction; returns the number of points to track
+    //                         (requests in extPrev_/extPrior_), or -1 when the frame is already done
+    //   trackExternalEnd():   applies tracked positions [x, y, ok]*n and finishes the frame
+    //   finishFrame():        keyframe creation / mapping (same as the end of track())
+    int trackExternalBegin(cv::Mat &image, double timestamp);
+
+    bool trackExternalEnd(const float *results, int count);
+
+    void finishFrame(cv::Mat &image, bool isKeyFrameRequired);
+
+    bool extHeadKeyframe_ = false;
+    std::vector<cv::Point2f> extPrev_;
+    std::vector<cv::Point2f> extPrior_;
+    std::vector<bool> extIs3d_;
+
     // [Web-SLAM] Phone sensor data for the next frame (set by System before track()).
     // gyroDelta: camera rotation from the previous frame to this frame, expressed in the previous
     //            camera frame (OpenCV camera axes: x right, y down, z forward).
@@ -106,6 +122,10 @@ public:
 
 private:
     bool process(cv::Mat &image, double timestamp);
+
+    int processHead(cv::Mat &image, double timestamp);
+
+    bool processTail(double timestamp);
 
     void preprocessImage(cv::Mat &image);
 
@@ -154,6 +174,11 @@ private:
     Eigen::Vector3d upCam_ = Eigen::Vector3d::Zero();
     Eigen::Vector3d upWorld_ = Eigen::Vector3d::Zero();
     int upWorldCount_ = 0;
+
+    // [Web-SLAM] external KLT state
+    bool externalKlt_ = false;
+    double extTimestamp_ = 0.0;
+    std::vector<int> extIds_;
 
     // [Web-SLAM] relocalization state
     bool lost_ = false;

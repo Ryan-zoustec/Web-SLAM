@@ -58,6 +58,7 @@ jobs:
           sed -i 's#emmake make -j install#emmake make -j4 install#g' build.sh
           # AlvaAR repo 裡的 Eigen 少了這個測試腳本範本，CMake 設定階段會失敗；只是測試用，補空檔即可
           touch eigen/scripts/buildtests.in
+          python3 "$GITHUB_WORKSPACE/alvaar-core/patches/opencv_wasm_simd_compat.py" opencv
           # SIMD：OpenCV 用 build_js.py --simd，其餘函式庫加 -msimd128；輸出到 build_simd/
           sed -i 's#^BUILD_TYPE="DEFAULT"#BUILD_TYPE="SIMD"#' build.sh
           bash -e build.sh
