@@ -20,7 +20,7 @@ index 8b8c2ed..d05d99c 100755
  }
 \ No newline at end of file
 diff --git a/src/slam/src/multi_view_geometry.cpp b/src/slam/src/multi_view_geometry.cpp
-index 59d82ba..20941b5 100755
+index 59d82ba..07c0134 100755
 --- a/src/slam/src/multi_view_geometry.cpp
 +++ b/src/slam/src/multi_view_geometry.cpp
 @@ -21,6 +21,8 @@ Eigen::Vector3d MultiViewGeometry::triangulate(const Sophus::SE3d &Tlr, const Ei
@@ -41,6 +41,15 @@ index 59d82ba..20941b5 100755
      );
  
      float focal = fx + fy;
+@@ -182,7 +184,7 @@ bool MultiViewGeometry::ceresPnP(
+     options.trust_region_strategy_type = ceres::LEVENBERG_MARQUARDT;
+     options.num_threads = 1;
+     options.max_num_iterations = maxIterations;
+-    options.max_solver_time_in_seconds = 0.005;
++    options.max_solver_time_in_seconds = deterministic ? 1.0e6 : 0.005; // Web-SLAM: no time limit in deterministic mode
+     options.function_tolerance = 1.e-3;
+     options.minimizer_progress_to_stdout = false;
+ 
 @@ -266,7 +268,7 @@ bool MultiViewGeometry::compute5ptEssentialMatrix(
              new opengv::sac_problems::relative_pose::CentralRelativePoseSacProblem(
                      adapter,
@@ -64,6 +73,35 @@ index 1e3630a..4ab364c 100755
      static bool p3pRansac(
              const std::vector<Eigen::Vector3d, Eigen::aligned_allocator<Eigen::Vector3d> > &observations,
              const std::vector<Eigen::Vector3d, Eigen::aligned_allocator<Eigen::Vector3d> > &wPoints,
+diff --git a/src/slam/src/optimizer.cpp b/src/slam/src/optimizer.cpp
+index 3bc9266..1e11afb 100755
+--- a/src/slam/src/optimizer.cpp
++++ b/src/slam/src/optimizer.cpp
+@@ -1,5 +1,6 @@
+ #include "optimizer.hpp"
+ #include "ceres_parametrization.hpp"
++#include "multi_view_geometry.hpp"
+ 
+ void Optimizer::localBA(Frame &newFrame)
+ {
+@@ -255,7 +256,7 @@ void Optimizer::localBA(Frame &newFrame)
+     options.num_threads = 1;
+     options.max_num_iterations = 5;
+     options.function_tolerance = 0.001;
+-    options.max_solver_time_in_seconds = 0.01; //10ms
++    options.max_solver_time_in_seconds = MultiViewGeometry::deterministic ? 1.0e6 : 0.01; //10ms (Web-SLAM: no limit in deterministic mode)
+     options.minimizer_progress_to_stdout = false;
+ 
+     ceres::Solver::Summary summary;
+@@ -319,7 +320,7 @@ void Optimizer::localBA(Frame &newFrame)
+ 
+         options.max_num_iterations = 5;
+         options.function_tolerance = 0.001;
+-        options.max_solver_time_in_seconds = 0.001; //1ms
++        options.max_solver_time_in_seconds = MultiViewGeometry::deterministic ? 1.0e6 : 0.001; //1ms (Web-SLAM: no limit in deterministic mode)
+ 
+         ceres::Solve(options, &problem, &summary);
+ 
 diff --git a/src/slam/src/state.cpp b/src/slam/src/state.cpp
 index 20be30f..6e96333 100755
 --- a/src/slam/src/state.cpp

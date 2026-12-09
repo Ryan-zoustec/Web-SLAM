@@ -402,6 +402,8 @@ export async function startSlam(ui, opts = {}) {
     if (r.type !== 'result') return;
     busy = false;
     const meta = pendingMeta;
+    if (stepMode && (debug.trace = debug.trace || []).length < 3000)
+      debug.trace.push([meta ? +meta.vt.toFixed(3) : null, r.status, r.pose ? r.pose.slice(12, 15).map((x) => +x.toFixed(5)) : null, r.points ? r.points.length : 0, r.plane ? 1 : 0, phase]);
     if (stepMode) {
       autoMeasureStep(meta);
       setTimeout(stepNext, 0);

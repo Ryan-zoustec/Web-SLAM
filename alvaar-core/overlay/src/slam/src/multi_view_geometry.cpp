@@ -184,7 +184,7 @@ bool MultiViewGeometry::ceresPnP(
     options.trust_region_strategy_type = ceres::LEVENBERG_MARQUARDT;
     options.num_threads = 1;
     options.max_num_iterations = maxIterations;
-    options.max_solver_time_in_seconds = 0.005;
+    options.max_solver_time_in_seconds = deterministic ? 1.0e6 : 0.005; // Web-SLAM: no time limit in deterministic mode
     options.function_tolerance = 1.e-3;
     options.minimizer_progress_to_stdout = false;
 
