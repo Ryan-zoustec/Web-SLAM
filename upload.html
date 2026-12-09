@@ -1,0 +1,49 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>上傳錄影檔到電腦</title>
+<style>
+  body { margin: 0; background: #111; color: #eee; font-family: system-ui, sans-serif; line-height: 1.6; }
+  main { max-width: 520px; margin: 0 auto; padding: 24px 20px; }
+  input[type=text] { width: 100%; box-sizing: border-box; font-size: 15px; padding: 8px; border-radius: 6px; border: 1px solid #555; background: #222; color: #eee; }
+  button { font-size: 17px; padding: 12px 22px; border-radius: 10px; border: 0; background: #2d9c8a; color: #fff; }
+  .hint { color: #aaa; font-size: 14px; }
+  #log { white-space: pre-wrap; font-size: 14px; }
+</style>
+</head>
+<body>
+<main>
+  <h1 style="font-size:20px">上傳錄影檔到電腦</h1>
+  <p class="hint">把感測器錄影下載下來的檔案（.json 感測器紀錄、.mp4 影片）傳到電腦的 test-videos/arcore/&lt;名稱&gt;/。
+    手機或平板要和電腦在同一個網段，並先在這個瀏覽器開一次伺服器網址接受憑證。</p>
+  <p>伺服器：<input type="text" id="server" value="https://192.168.0.141:8765"></p>
+  <p>名稱（不填就用檔名）：<input type="text" id="name" placeholder="例如 cap-12091100"></p>
+  <p><input type="file" id="files" multiple accept=".json,.mp4,.webm,video/*,application/json"></p>
+  <p><button id="go">上傳</button></p>
+  <div id="log"></div>
+</main>
+<script>
+  const $ = (id) => document.getElementById(id);
+  const out = (t) => ($('log').textContent += t + '\n');
+  $('go').onclick = async () => {
+    const server = $('server').value.trim().replace(/\/+$/, '');
+    const files = [...$('files').files];
+    if (!files.length) return out('請先選檔案');
+    for (const f of files) {
+      // 名稱：手動填的，否則取檔名去掉副檔名與「 2」之類的重複編號
+      const name = ($('name').value.trim() || f.name.replace(/\.[^.]+$/, '').replace(/\s+\d+$/, '')).replace(/[^\w.-]/g, '_');
+      const target = /\.json$/i.test(f.name) ? 'capture.json' : /\.webm$/i.test(f.name) ? 'video.webm' : 'video.mp4';
+      out(`上傳 ${f.name}（${(f.size / 1e6).toFixed(1)} MB）→ ${name}/${target} …`);
+      try {
+        const r = await fetch(`${server}/record/${encodeURIComponent(name)}/file/${target}`, { method: 'POST', body: f });
+        out(r.ok ? '  完成' : `  失敗：HTTP ${r.status}`);
+      } catch (e) {
+        out(`  失敗：${e.message}（先在這個瀏覽器開 ${server} 接受憑證、確認同一個網段）`);
+      }
+    }
+  };
+</script>
+</body>
+</html>
