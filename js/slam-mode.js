@@ -3,6 +3,7 @@
 // 相機畫面送進 Worker 裡的 AlvaAR 算相機姿態與平面，主執行緒只負責融合與顯示。
 import * as THREE from 'three';
 import { createModel, addSceneLights } from './model.js';
+import { createSandbox } from './sandbox.js';
 import { sensors, relativeRotation } from './sensors.js';
 import { ScanCoverage, PlaneFusion, FocalCalibrator, alvaFovForFocal } from './scan.js';
 import { CoverageTiles } from './coverage-tiles.js';
@@ -175,8 +176,16 @@ export async function startSlam(ui, opts = {}) {
   const upright = new THREE.Group(); // 把模型的 +Y 轉到平面的 +Z
   upright.rotation.x = Math.PI / 2;
   holder.add(upright);
-  const model = createModel();
+  // 放置的內容：沙盒世界（預設）或機器人（?world=robot）
+  const world = opts.world === 'robot' ? 'robot' : 'sandbox';
+  let model = world === 'robot' ? createModel() : createSandbox(1);
   upright.add(model.root);
+  function setContent(c) {
+    upright.remove(model.root);
+    model = c;
+    upright.add(model.root);
+    applyModelScale();
+  }
   // 單眼 SLAM 沒有真實尺度：模型高約為「放置時相機到平面距離」的 35%，使用者再用 ± 調倍率
   let userScale = 1;
   let baseScale = 1;
@@ -714,28 +723,58 @@ export async function startSlam(ui, opts = {}) {
     return out;
   }
 
-  // opts.baseScale：指定大小（重新定位時沿用原本的實際大小）
-  // opts.yawDir：模型正面要朝的世界方向（重新定位時沿用原本的朝向）；沒給就面向使用者
-  // opts.keepRefs：保留參考畫面（重新定位）；使用者重新放置時會清掉重拍
+  // opts.totalScale：指定整體大小（內容單位 → 世界；重新定位時沿用原本的實際大小）
+  // opts.yawDir：內容正面（+Z）要朝的世界方向；沒給就面向使用者
+  // opts.keepRefs：重新定位放回（保留參考畫面與內容）；使用者放置時會清掉重拍
   function place(point, cam = camera, opts = {}) {
-    anchor.copy(point);
-    // 有 AI 深度算出的真實尺度：模型高 30 公分；沒有：高約為相機到平面距離的 35%
-    baseScale = opts.baseScale ?? (depth.scale ? MODEL_HEIGHT_M / depth.scale : cam.position.distanceTo(point) * 0.35);
+    let center = point;
+    let yawDir = opts.yawDir;
+    let fitted = false;
+
+    if (!opts.keepRefs && world === 'sandbox') {
+      // 面錨點：沙盒自動貼合掃描過的平面範圍（中心、方向、長寬），而不是只放在點擊位置
+      const region = tiles.regionBox();
+      let w;
+      let d;
+      if (region && region.sizeMajor > 0 && region.sizeMinor > 0) {
+        w = region.sizeMajor * 0.92;
+        d = region.sizeMinor * 0.92;
+        center = fusion.project(region.center);
+        yawDir = region.axisMinor.clone();
+        fitted = true;
+      } else {
+        w = cam.position.distanceTo(point) * 0.6;
+        d = w * 0.7;
+      }
+      setContent(createSandbox(d / w));
+      opts = { ...opts, totalScale: w * userScale };
+    }
+
+    anchor.copy(center);
+    if (opts.totalScale != null) baseScale = opts.totalScale / userScale;
+    else if (opts.baseScale != null) baseScale = opts.baseScale;
+    // 機器人：有 AI 深度算出的真實尺度就高 30 公分；沒有就高約為相機到平面距離的 35%
+    else baseScale = depth.scale ? MODEL_HEIGHT_M / depth.scale : cam.position.distanceTo(center) * 0.35;
     applyModelScale();
-    holder.position.copy(point);
+    holder.position.copy(center);
     holder.quaternion.setFromUnitVectors(Z, fusion.normal);
     holder.updateMatrixWorld(true);
-    const target = opts.yawDir ? point.clone().add(opts.yawDir) : cam.position.clone();
-    const local = upright.worldToLocal(target).sub(upright.worldToLocal(point.clone()));
+    const target = yawDir ? center.clone().add(yawDir) : cam.position.clone();
+    const local = upright.worldToLocal(target).sub(upright.worldToLocal(center.clone()));
     model.root.rotation.y = Math.atan2(local.x, local.z);
     holder.visible = true;
     phase = 'placed';
     if (!opts.keepRefs) {
       reloc.clear();
       captureReference(cam);
-      tel.event('place', { metric: !!depth.scale });
+      tel.event('place', { metric: !!depth.scale, world, fitted });
     }
-    ui.setStatus(depth.scale ? '已放置（實際高 30 公分）。點其他位置可移動模型' : '已放置。點其他位置可移動模型');
+    if (world === 'sandbox') {
+      const m = depth.enabled && (scaleFix.count || depthInit.points) ? `約 ${(baseScale * userScale).toFixed(2)} 公尺寬` : '';
+      ui.setStatus(`${fitted ? '沙盒已貼合掃描範圍' : '沙盒已放置（掃描範圍不足，用預設大小）'}${m ? `，${m}` : ''}`);
+    } else {
+      ui.setStatus(depth.scale ? '已放置（實際高 30 公分）。點其他位置可移動模型' : '已放置。點其他位置可移動模型');
+    }
   }
 
   // 整個世界（SLAM 座標）乘上 s：相機、模型、平面、方格、參考畫面位置
@@ -768,40 +807,90 @@ export async function startSlam(ui, opts = {}) {
     holder.updateMatrixWorld(true);
   }
 
-  // 模型正前方一點（在平面上、距離 = 0.5 × 模型基準大小）
-  function forwardPoint() {
+  // 面錨點的控制點（世界座標）：沙盒是中心、前緣中點、四角；機器人是腳底中心、正前方一點
+  function controlPointsWorld() {
     holder.updateMatrixWorld(true);
-    const dir = new THREE.Vector3(0, 0, 1).transformDirection(model.root.matrixWorld);
-    dir.addScaledVector(fusion.normal, -dir.dot(fusion.normal)).normalize();
-    return holder.position.clone().addScaledVector(dir, 0.5 * baseScale);
+    return model.localPoints.map(([x, z]) => model.root.localToWorld(new THREE.Vector3(x, 0, z)));
   }
 
-  // 拍一張參考畫面：記下放置點與正前方點在畫面上的位置。
-  // 放置點不必在畫面裡：只要畫面拍到同一個平面，單應性就能推算畫面外的點（限制在畫面範圍 3 倍內）
+  // 拍一張參考畫面：記下每個控制點在畫面上的位置（可在畫面外：只要拍到同一個平面，單應性就能推算；限畫面範圍 3 倍內）
   function captureReference(cam) {
     if (!fusion.ready) return false;
     cam.updateMatrixWorld();
     const dir = new THREE.Vector3(0, 0, -1).applyQuaternion(cam.quaternion);
     if (dir.dot(fusion.normal) > -0.25) return false; // 幾乎沒看著平面（平視、看牆）的畫面，平面特徵太少
-    const pts = [holder.position.clone(), forwardPoint()].map((p) => p.project(cam));
-    if (pts.some((p) => Math.abs(p.x) > 3 || Math.abs(p.y) > 3 || p.z > 1)) return false; // 太遠或在相機後方
-    reloc.addReference(reloc.grab(video, crop), pts, { dir, pos: cam.position.clone(), epoch: mapEpoch });
+    const pts = controlPointsWorld().map((p) => p.project(cam));
+    const valid = pts.map((p) => Math.abs(p.x) <= 3 && Math.abs(p.y) <= 3 && p.z <= 1);
+    if (!valid[0] || valid.filter(Boolean).length < 2) return false;
+    const safe = pts.map((p, i) => (valid[i] ? p : new THREE.Vector3(0, 0, 0)));
+    reloc.addReference(reloc.grab(video, crop), safe, { dir, pos: cam.position.clone(), epoch: mapEpoch, valid });
     return true;
   }
 
-  // 重新定位比對結果：兩個點投到新地圖的平面 → 位置、朝向、大小都還原
+  // 2D 相似轉換最小平方擬合（Umeyama）：內容座標 a → 平面座標 b，求旋轉 θ、縮放 s、平移 t
+  function fitSimilarity(pairs) {
+    const solve = (ps) => {
+      const n = ps.length;
+      const ax = ps.reduce((v, p) => v + p.a[0], 0) / n;
+      const ay = ps.reduce((v, p) => v + p.a[1], 0) / n;
+      const bx = ps.reduce((v, p) => v + p.b[0], 0) / n;
+      const by = ps.reduce((v, p) => v + p.b[1], 0) / n;
+      let sd = 0;
+      let sc = 0;
+      let va = 0;
+      for (const p of ps) {
+        const a0 = p.a[0] - ax;
+        const a1 = p.a[1] - ay;
+        const b0 = p.b[0] - bx;
+        const b1 = p.b[1] - by;
+        sd += a0 * b0 + a1 * b1;
+        sc += a0 * b1 - a1 * b0;
+        va += a0 * a0 + a1 * a1;
+      }
+      const th = Math.atan2(sc, sd);
+      const c = Math.cos(th);
+      const sn = Math.sin(th);
+      const sc2 = (c * sd + sn * sc) / Math.max(va, 1e-12);
+      const tx = bx - sc2 * (c * ax - sn * ay);
+      const ty = by - sc2 * (sn * ax + c * ay);
+      const res = ps.map((p) => Math.hypot(sc2 * (c * p.a[0] - sn * p.a[1]) + tx - p.b[0], sc2 * (sn * p.a[0] + c * p.a[1]) + ty - p.b[1]));
+      return { th, s: sc2, tx, ty, res };
+    };
+    let fit = solve(pairs);
+    if (pairs.length >= 4) {
+      // 剔除離群點（偏差大於中位數 3 倍）後重算
+      const med = [...fit.res].sort((x, y) => x - y)[fit.res.length >> 1];
+      const keep = pairs.filter((p, i) => fit.res[i] <= Math.max(3 * med, 0.02 * fit.s));
+      if (keep.length >= 3 && keep.length < pairs.length) fit = solve(keep);
+    }
+    return fit;
+  }
+
+  // 重新定位比對結果：所有控制點投到新地圖的平面 → 最小平方擬合整個面的位置、方向、大小
   function onRelocResult(res, cam, meta) {
     if (phase !== 'recover' || !res.found || !fusion.ready) return;
-    const hits = res.points.map((p) => {
+    const valid = res.ref?.valid || res.points.map(() => true);
+    const n = fusion.normal;
+    const ref = Math.abs(n.y) < 0.9 ? new THREE.Vector3(0, 1, 0) : new THREE.Vector3(1, 0, 0);
+    const e1 = ref.addScaledVector(n, -ref.dot(n)).normalize();
+    const e2 = new THREE.Vector3().crossVectors(n, e1);
+    const pairs = [];
+    res.points.forEach((p, i) => {
+      if (!valid[i] || !model.localPoints[i]) return;
       raycaster.setFromCamera(p, cam);
-      return fusion.intersect(raycaster.ray.origin, raycaster.ray.direction);
+      const h = fusion.intersect(raycaster.ray.origin, raycaster.ray.direction);
+      if (!h) return;
+      const [x, z] = model.localPoints[i];
+      pairs.push({ a: [z, x], b: [h.dot(e1), h.dot(e2)] }); // 內容 (z, x) ↔ 平面 (e1, e2)，與 three.js 右手座標一致
     });
-    if (!hits[0] || !hits[1]) return;
-    const len = hits[0].distanceTo(hits[1]);
-    if (!(len > 1e-6)) return;
-    finishRecover(hits[0], cam, meta, { baseScale: len / 0.5, yawDir: hits[1].clone().sub(hits[0]) });
-    tel.event('image_reloc', { inliers: res.inliers, ref: res.ref?.id, refs: reloc.count, ms: Math.round(performance.now() - recoverStart) });
-    ui.setStatus(`已依畫面比對放回原位（對應點 ${res.inliers}）`);
+    if (pairs.length < 2) return;
+    const fit = fitSimilarity(pairs);
+    if (!(fit.s > 1e-6)) return;
+    const center = e1.clone().multiplyScalar(fit.tx).addScaledVector(e2, fit.ty).addScaledVector(n, fusion.d);
+    const yawDir = e1.clone().multiplyScalar(Math.cos(fit.th)).addScaledVector(e2, Math.sin(fit.th));
+    finishRecover(center, cam, meta, { totalScale: fit.s, yawDir });
+    tel.event('image_reloc', { inliers: res.inliers, ref: res.ref?.id, refs: reloc.count, points: pairs.length, ms: Math.round(performance.now() - recoverStart) });
+    ui.setStatus(`已依畫面比對整面接回（${pairs.length} 個控制點、對應點 ${res.inliers}）`);
   }
 
   // 切換到新地圖並放回模型
@@ -851,7 +940,7 @@ export async function startSlam(ui, opts = {}) {
       if (reloc.needsMoreRefs(dir, camera.position, mapEpoch, sceneScale())) captureReference(camera);
     }
 
-    if (phase === 'placed' && depth.scale) {
+    if (phase === 'placed' && depth.scale && model.kind === 'robot') {
       // 真實尺度估出來（或變得更準）後，模型大小平滑地調整成 30 公分
       const target = MODEL_HEIGHT_M / depth.scale;
       if (Math.abs(target - baseScale) > target * 0.01) {

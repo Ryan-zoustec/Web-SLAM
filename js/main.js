@@ -64,7 +64,7 @@ async function main() {
       $('intro').hidden = true;
       $('hud').hidden = false;
       if (useXR) {
-        controller = await startXR(ui, { scanDeg });
+        controller = await startXR(ui, { scanDeg, world: params.get('world') || 'sandbox' });
       } else {
         await sensorAsk;
         startSensors();
@@ -79,6 +79,7 @@ async function main() {
           legacy: params.has('legacy'), // 用原版 AlvaAR 核心（比較用）
           gpu: params.get('gpu') !== '0', // ?gpu=0 強制用 CPU 光流（比較用）
           simd: params.has('simd'), // 用 SIMD 版核心
+          world: params.get('world') || 'sandbox', // 放置內容：sandbox（沙盒世界）或 robot
           depthUrl: resolveDepthUrl(params), // AI 深度 API（?depth=https://… 設定一次會記住）
           noBitmap: params.has('nobitmap'), // 強制關快速取像
           scanDeg,

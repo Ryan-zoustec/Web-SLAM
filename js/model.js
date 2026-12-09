@@ -89,7 +89,8 @@ export function createModel() {
     ring.rotation.z = s * 0.5;
   }
 
-  return { root, update };
+  // 錨點控制點（內容座標 x、z）：腳底中心、正前方一點
+  return { root, update, localPoints: [[0, 0], [0, 0.5]], kind: 'robot' };
 }
 
 export function addSceneLights(scene) {

@@ -82,6 +82,48 @@ export class CoverageTiles {
     this.dirty = true;
   }
 
+  // 掃描過的平面範圍：用有資料的格子做 PCA 得到主方向，再取 5%–95% 分位數當長寬（擋掉零星雜點）。
+  // 回傳 { center, axisMajor, axisMinor, sizeMajor, sizeMinor }（世界座標），格子太少回傳 null
+  regionBox(minCount = 2) {
+    const f = this.frame;
+    if (!f) return null;
+    let cells = [...this.cells.values()].filter((c) => c.n >= minCount);
+    if (cells.length < 8) cells = [...this.cells.values()];
+    if (cells.length < 8) return null;
+    const pts = cells.map((c) => [(c.i + 0.5) * f.cell, (c.j + 0.5) * f.cell]);
+    const mx = pts.reduce((s, p) => s + p[0], 0) / pts.length;
+    const my = pts.reduce((s, p) => s + p[1], 0) / pts.length;
+    let sxx = 0;
+    let syy = 0;
+    let sxy = 0;
+    for (const [x, y] of pts) {
+      sxx += (x - mx) ** 2;
+      syy += (y - my) ** 2;
+      sxy += (x - mx) * (y - my);
+    }
+    const th = 0.5 * Math.atan2(2 * sxy, sxx - syy); // 主方向角度
+    const u = [Math.cos(th), Math.sin(th)];
+    const v = [-Math.sin(th), Math.cos(th)];
+    const pu = pts.map(([x, y]) => (x - mx) * u[0] + (y - my) * u[1]).sort((a, b) => a - b);
+    const pv = pts.map(([x, y]) => (x - mx) * v[0] + (y - my) * v[1]).sort((a, b) => a - b);
+    const q = (arr, p) => arr[Math.min(arr.length - 1, Math.max(0, Math.round(p * (arr.length - 1))))];
+    const u0 = q(pu, 0.05) - f.cell / 2;
+    const u1 = q(pu, 0.95) + f.cell / 2;
+    const v0 = q(pv, 0.05) - f.cell / 2;
+    const v1 = q(pv, 0.95) + f.cell / 2;
+    const cu = (u0 + u1) / 2;
+    const cv = (v0 + v1) / 2;
+    const to3 = (a, b) => f.origin.clone().addScaledVector(f.e1, a).addScaledVector(f.e2, b);
+    const center = to3(mx + cu * u[0] + cv * v[0], my + cu * u[1] + cv * v[1]);
+    const axU = f.e1.clone().multiplyScalar(u[0]).addScaledVector(f.e2, u[1]).normalize();
+    const axV = f.e1.clone().multiplyScalar(v[0]).addScaledVector(f.e2, v[1]).normalize();
+    const su = u1 - u0;
+    const sv = v1 - v0;
+    return su >= sv
+      ? { center, axisMajor: axU, axisMinor: axV, sizeMajor: su, sizeMinor: sv }
+      : { center, axisMajor: axV, axisMinor: axU, sizeMajor: sv, sizeMinor: su };
+  }
+
   update() {
     if (!this.dirty || !this.frame) return;
     this.dirty = false;

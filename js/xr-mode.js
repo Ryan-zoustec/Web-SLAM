@@ -2,6 +2,7 @@
 // 平面偵測與追蹤都由裝置原生 SLAM 負責，網頁只做 hit-test 與錨點。
 import * as THREE from 'three';
 import { createModel, addSceneLights } from './model.js';
+import { createSandbox } from './sandbox.js';
 import { ScanCoverage } from './scan.js';
 import { CoverageTiles } from './coverage-tiles.js';
 import { saveFocal } from './fov-presets.js';
@@ -48,10 +49,15 @@ export async function startXR(ui, opts = {}) {
   holder.visible = false;
   scene.add(holder);
 
-  const model = createModel();
-  let scale = 0.2; // 公尺
-  model.root.scale.setScalar(scale);
+  // 放置的內容：沙盒世界（預設）或機器人（?world=robot）。單位：公尺
+  const world = opts.world === 'robot' ? 'robot' : 'sandbox';
+  let model = world === 'robot' ? createModel() : createSandbox(1);
+  let baseScale = world === 'robot' ? 0.2 : 0.5;
+  let userScale = 1;
+  const applyScale = () => model.root.scale.setScalar(baseScale * userScale);
+  applyScale();
   holder.add(model.root);
+  const anchorOffset = new THREE.Matrix4(); // 錨點姿態 → 內容中心（沙盒中心可能不在點擊位置）
 
   await renderer.xr.setSession(session);
   const refSpace = renderer.xr.getReferenceSpace();
@@ -126,9 +132,32 @@ export async function startXR(ui, opts = {}) {
     const pose = lastHit.getPose(refSpace);
     if (!pose) return;
 
-    holder.matrix.fromArray(pose.transform.matrix);
+    const hitM = new THREE.Matrix4().fromArray(pose.transform.matrix);
+    holder.matrix.copy(hitM);
     holder.visible = true;
     faceCamera();
+
+    if (world === 'sandbox') {
+      // 面錨點：沙盒自動貼合掃描過的平面範圍（WebXR 的 local 空間 Y 軸朝上，水平面可直接用平移）
+      const region = tiles.regionBox(1);
+      const hitPos = new THREE.Vector3().setFromMatrixPosition(hitM);
+      let w = 0.5;
+      let d = 0.35;
+      if (region && region.sizeMajor > 0.1 && Math.abs(region.center.y - hitPos.y) < 0.1) {
+        w = region.sizeMajor * 0.92;
+        d = region.sizeMinor * 0.92;
+        holder.matrix.makeTranslation(region.center.x, hitPos.y, region.center.z);
+      }
+      holder.remove(model.root);
+      model = createSandbox(d / w);
+      holder.add(model.root);
+      baseScale = w;
+      applyScale();
+      if (region) model.root.rotation.y = Math.atan2(region.axisMinor.x, region.axisMinor.z);
+      else faceCamera();
+      ui.setStatus(`沙盒已${region ? '貼合掃描範圍' : '放置'}（約 ${(w * userScale).toFixed(2)} × ${(d * userScale).toFixed(2)} 公尺）`);
+    }
+    anchorOffset.copy(hitM).invert().multiply(holder.matrix);
 
     if (anchor) {
       anchor.delete?.();
@@ -141,7 +170,7 @@ export async function startXR(ui, opts = {}) {
         anchor = null;
       }
     }
-    ui.setStatus('已放置。點其他位置可移動模型');
+    if (world !== 'sandbox') ui.setStatus('已放置。點其他位置可移動模型');
   });
 
   // 點工具列時不要觸發放置
@@ -204,7 +233,7 @@ export async function startXR(ui, opts = {}) {
 
       if (anchor && holder.visible) {
         const ap = frame.getPose(anchor.anchorSpace, refSpace);
-        if (ap) holder.matrix.fromArray(ap.transform.matrix);
+        if (ap) holder.matrix.fromArray(ap.transform.matrix).multiply(anchorOffset);
       }
     }
     model.update(t);
@@ -229,8 +258,8 @@ export async function startXR(ui, opts = {}) {
       ui.setStatus('點螢幕重新放置模型');
     },
     scaleBy(k) {
-      scale = THREE.MathUtils.clamp(scale * k, 0.03, 3);
-      model.root.scale.setScalar(scale);
+      userScale = THREE.MathUtils.clamp(userScale * k, 0.1, 10);
+      applyScale();
     },
     stop() {
       session.end();
