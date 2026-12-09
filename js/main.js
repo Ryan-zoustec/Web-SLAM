@@ -77,6 +77,7 @@ async function main() {
           recalibrate: params.has('calibrate'),
           bitmap: params.has('bitmap'), // 強制開快速取像（測 Safari 用）
           legacy: params.has('legacy'), // 用原版 AlvaAR 核心（比較用）
+          gpu: params.get('gpu') !== '0', // ?gpu=0 強制用 CPU 光流（比較用）
           depthUrl: resolveDepthUrl(params), // AI 深度 API（?depth=https://… 設定一次會記住）
           noBitmap: params.has('nobitmap'), // 強制關快速取像
           scanDeg,

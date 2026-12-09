@@ -201,6 +201,8 @@ export async function startSlam(ui, opts = {}) {
   const upSide = { right: 0, wrong: 0 };
   let lastTrackT = 0; // 最後一次成功追蹤的時間
   let core = 'legacy'; // 'sensors'：本專案修改過的 AlvaAR（陀螺儀輔助）；'legacy'：原版
+  let gpuFlow = false; // 光流在 WebGPU 上算
+  let gpuMs = 0;
   let lastSentImuQ = null; // 上一張送出畫面時的陀螺儀姿態（算兩幀之間的轉動量）
   let coasting = false; // 地圖重建期間：模型留在畫面上，靠陀螺儀維持
   let relocalizing = false; // 核心正在對原地圖重新定位（地圖、平面、模型位置都還有效）
@@ -260,13 +262,15 @@ export async function startSlam(ui, opts = {}) {
       worker.onmessage = (e) => {
         if (e.data.type === 'ready') {
           core = e.data.core || 'legacy';
+          gpuFlow = !!e.data.gpu;
+          debug.gpu = gpuFlow;
           debug.core = core;
           resolve(e.data.intrinsics);
         }
         else if (e.data.type === 'error') reject(new Error(e.data.message));
       };
       worker.onerror = (e) => reject(new Error(e.message || '定位模組載入失敗'));
-      worker.postMessage({ type: 'init', width: pw, height: ph, fov, core: opts.legacy ? 'legacy' : 'sensors' });
+      worker.postMessage({ type: 'init', width: pw, height: ph, fov, core: opts.legacy ? 'legacy' : 'sensors', gpu: opts.gpu !== false });
     });
     focal = intrinsics.fy;
     fovParam = fov;
@@ -296,7 +300,7 @@ export async function startSlam(ui, opts = {}) {
     const mode = syncMode ? '同步畫面' : sensors.qReady ? '即時畫面＋陀螺儀預測' : '即時畫面';
     const fps = slamMs > 0 ? Math.min(30, 1000 / Math.max(slamMs, 33)).toFixed(0) : '–';
     ui.setBadge(
-      `${core === 'sensors' ? '陀螺儀核心' : '原版核心'} · ${mode} · 計算 ${slamMs.toFixed(0)} ms（約 ${fps} fps）· 中斷 ${resetCount} 次 · ${pw}×${ph} · ${vdeg}°（${calibInfo}）` +
+      `${core === 'sensors' ? '陀螺儀核心' : '原版核心'}${gpuFlow ? `＋GPU 光流（${gpuMs.toFixed(1)} ms）` : ''} · ${mode} · 計算 ${slamMs.toFixed(0)} ms（約 ${fps} fps）· 中斷 ${resetCount} 次 · ${pw}×${ph} · ${vdeg}°（${calibInfo}）` +
         (useBitmap ? ' · 快速取像' : '') +
         depth.describe()
     );
@@ -358,6 +362,7 @@ export async function startSlam(ui, opts = {}) {
     busy = false;
     const meta = pendingMeta;
     slamMs = slamMs * 0.9 + r.ms * 0.1;
+    if (r.gpuMs != null) gpuMs = gpuMs * 0.9 + r.gpuMs * 0.1;
     if (meta) latency = latency * 0.9 + (performance.now() - meta.t0) * 0.1;
     debug.counts[r.status] = (debug.counts[r.status] || 0) + 1;
     if (r.planeRequest) debug.planes[r.plane ? 'found' : 'none']++;

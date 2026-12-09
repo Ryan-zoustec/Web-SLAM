@@ -6,7 +6,10 @@
 //   legacy ：原版 AlvaAR（vendor/alvaar/），只用影像
 // 預設先載入 sensors 版，沒有（還沒編譯好）或載入失敗就用 legacy。
 
+import { GpuKlt } from './gpu-klt.js';
+
 let alva = null;
+let gpu = null; // WebGPU 光流（金字塔 KLT）；沒有就用核心裡的 CPU 版
 let core = 'legacy';
 let width = 0;
 let height = 0;
@@ -36,8 +39,12 @@ self.onmessage = async (e) => {
       core = loaded.core;
       alva = await loaded.AlvaAR.Initialize(m.width, m.height, m.fov);
       if (core === 'sensors' && typeof alva.findCameraPoseWithSensors !== 'function') core = 'legacy';
+      // WebGPU 光流：需要修改版核心的「分段處理」介面
+      if (m.gpu !== false && core === 'sensors' && typeof alva.beginFrameExternal === 'function') {
+        gpu = await GpuKlt.create(m.width, m.height);
+      }
       const { fx, fy, cx, cy } = alva.intrinsics;
-      self.postMessage({ type: 'ready', intrinsics: { fx, fy, cx, cy }, core });
+      self.postMessage({ type: 'ready', intrinsics: { fx, fy, cx, cy }, core, gpu: !!gpu });
     } catch (err) {
       self.postMessage({ type: 'error', message: String((err && err.message) || err) });
     }
@@ -69,7 +76,22 @@ self.onmessage = async (e) => {
     // 1 = 追蹤中、2 = 追蹤重設（地圖座標系已改變）、3 = 還在初始化、4 = 追丟但地圖保留、重新定位中（修改版核心）
     let status;
     let pose = null;
-    if (core === 'sensors' && m.sensors) {
+    let gpuMs = null;
+    if (gpu && !gpu.lost && m.sensors) {
+      // GPU 路徑：這一幀的金字塔在 GPU 上建好 → 核心前半段列出要追的點 → GPU KLT → 核心後半段
+      gpu.pushFrame(pixels.data);
+      const b = alva.beginFrameExternal(pixels, m.sensors);
+      if (b.done) {
+        status = b.status;
+        if (b.pose) pose = Array.from(b.pose);
+      } else {
+        const tracked = await gpu.track(b.requests, b.count);
+        gpuMs = gpu.lastMs;
+        const e = alva.endFrameExternal(tracked, b.count);
+        status = e.status;
+        if (e.pose) pose = Array.from(e.pose);
+      }
+    } else if (core === 'sensors' && m.sensors) {
       const r = alva.findCameraPoseWithSensors(pixels, m.sensors);
       status = r.status;
       if (r.pose) pose = Array.from(r.pose);
@@ -89,7 +111,7 @@ self.onmessage = async (e) => {
       points = alva.getFramePoints();
     }
 
-    const reply = { type: 'result', status, pose, plane, planeRequest: m.findPlane, points, ms: performance.now() - t0 };
+    const reply = { type: 'result', status, pose, plane, planeRequest: m.findPlane, points, ms: performance.now() - t0, gpuMs };
     if (m.buffer) {
       reply.buffer = m.buffer;
       self.postMessage(reply, [m.buffer]);

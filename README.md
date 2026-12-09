@@ -76,6 +76,13 @@
 
 實測（測試影片，`__slamDebug.simulateCoreLost()` 強制追丟 5 次）：5 次都在原地圖接回，約 165–470 ms（1–7 幀），沒有重建地圖。
 
+## WebGPU 光流
+
+修改版核心把每一幀拆成前後兩段（`beginFrameExternal`／`endFrameExternal`），中間的影像金字塔與 KLT 光流改在 WebGPU 上算（`js/gpu-klt.js`）：灰階 → 4 層金字塔（與 OpenCV pyrDown 相同）→ 每點一條執行緒的金字塔 KLT（9×9 視窗）＋前後向檢查。金字塔留在 GPU 上，只讀回點座標。這條路徑上核心不再建 CPU 金字塔。
+
+- 有 WebGPU 且核心支援時自動使用；`?gpu=0` 強制用 CPU 光流比較。徽章會顯示「＋GPU 光流（X ms）」。
+- 桌機實測（RTX 3060 Ti）：位移誤差 0.003–0.1 像素；220 點連同上傳、金字塔、讀回約 5 ms。整體追蹤品質與 CPU 相同，但桌機 CPU 本來就快、GPU 路徑每幀要等讀回，處理的幀數反而較少（22 秒 430 幀 vs CPU 547 幀）。手機 CPU 慢很多，效益要實機比較。
+
 ## AI 深度 API（真實尺度）
 
 `depth-server/` 是跑在本機 GPU 上的深度預測服務（Depth Anything V2 Metric 室內 Small，Apache-2.0）。網頁每約 1.5 秒送一張關鍵幀與平面上幾個點的位置，伺服器回傳那些點的公尺深度；網頁比較 SLAM 距離與公尺深度，得出「1 單位 = 幾公尺」，模型就以實際 30 公分高擺放。非同步、低頻率，伺服器慢或斷線都不影響追蹤。
@@ -119,6 +126,7 @@ js/coverage-tiles.js  掃描時在平面上畫已收集資料的色塊
 js/pose-filter.js     顯示用姿態：陀螺儀預測旋轉、位置去抖動與預測
 js/fov-presets.js     相機視角來源：機型預設表、儲存與可信度
 js/fov-calibration.js 原地轉動校正視角
+js/gpu-klt.js         WebGPU 影像金字塔與 KLT 光流
 js/depth-scale.js     呼叫 AI 深度 API，估計真實尺度
 js/relocalizer.js     重新定位：拍參考畫面、送去比對
 js/reloc-worker.js    重新定位 Worker：ORB 比對、RANSAC 單應性
