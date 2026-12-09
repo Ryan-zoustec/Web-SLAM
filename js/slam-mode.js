@@ -528,8 +528,11 @@ export async function startSlam(ui, opts = {}) {
         const camFwd = new THREE.Vector3(0, 0, -1).applyQuaternion(slamCam.quaternion);
         // 沒有重力感測器時的法向量先驗：掃描期間視線方向的平均（取反向）
         if (!upWorld && (phase === 'scan' || phase === 'recover' || !fusion.prior)) {
-          // 沒有重力時，核心的平面方向（RANSAC 找主平面）實測會抓到別的面，這裡改用視線方向近似；有重力的手機不走這裡
-          const target = camFwd.clone().negate();
+          // 沒有重力時，核心的平面方向（RANSAC 找主平面）實測會抓到別的面，這裡用相機姿態近似；有重力的手機不走這裡。
+          // 假設手機正著拿、斜 45° 左右看著桌面／地面：法向量 ≈ 「畫面上方」與「視線反方向」的平均
+          // （只用視線反方向等於假設鏡頭垂直朝下，斜看桌面時會把平面算成接近直立）
+          const camUp = new THREE.Vector3(0, 1, 0).applyQuaternion(slamCam.quaternion);
+          const target = camFwd.clone().negate().add(camUp).normalize();
           fusion.prior = fusion.prior ? fusion.prior.lerp(target, 0.1).normalize() : target;
         }
         if (upWorld && Number.isFinite(p.x)) {

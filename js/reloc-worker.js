@@ -5,6 +5,16 @@
 // 3. RANSAC 求單應性，把參考畫面上的「放置點像素」換算到查詢畫面
 // 影像比對函式庫：jsfeat（MIT，https://github.com/inspirit/jsfeat）
 self.window = self; // jsfeat 最後會把自己掛到 window 上，Worker 裡沒有 window
+// 固定種子的亂數（jsfeat 的 RANSAC 用 Math.random）：同一支測試影片每次比對結果一樣；對即時使用沒有差別
+(() => {
+  let seed = 98765;
+  Math.random = () => {
+    seed = (seed + 0x6d2b79f5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+})();
 importScripts('../vendor/jsfeat/jsfeat-min.js'); // jsfeat（MIT），固定在 4c7b336 版
 
 const MAX_CORNERS = 800;

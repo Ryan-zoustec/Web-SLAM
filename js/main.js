@@ -10,7 +10,7 @@ import { resolveDepthUrl } from './depth-scale.js';
 const $ = (id) => document.getElementById(id);
 
 // 版本標示：手機上確認載到的是不是最新版（GitHub Pages／Safari 會快取幾分鐘）
-export const APP_VERSION = '2026-12-09 seeded b7';
+export const APP_VERSION = '2026-12-09 seeded b8';
 const params = new URLSearchParams(location.search);
 
 const ui = {
@@ -92,7 +92,8 @@ async function main() {
           autoPlaceAt: params.has('step') && params.has('measure') ? Number(params.get('place')) || 4 : null,
           scanDeg,
         });
-        if (params.has('measure') && params.get('video')) runMeasure(params.get('measure') || 'run', Number(params.get('place')) || 4, resolveDepthUrl(params));
+        // 量測結果存到哪台伺服器：?save=（逐格可重現時深度要關掉，就用這個指定），沒給就用深度 API
+        if (params.has('measure') && params.get('video')) runMeasure(params.get('measure') || 'run', Number(params.get('place')) || 4, params.get('save') || resolveDepthUrl(params));
         $('sync-btn').textContent = params.has('sync') ? '同步畫面' : '即時畫面';
       }
     } catch (err) {
