@@ -228,6 +228,15 @@ export async function startSlam(ui, opts = {}) {
   const MODEL_HEIGHT_M = 0.3; // 有真實尺度時，模型高 30 公分
   // 運行統計：有接本機深度 API 時，回傳定位狀況到伺服器（/stats 分析）
   const tel = new Telemetry(opts.depthUrl);
+  // 一開始就確認深度 API 連得上；連不上時明白告訴使用者（手機上常見原因：這個瀏覽器還沒接受伺服器憑證、不在同一個網段）
+  if (depth.enabled) {
+    fetch(`${depth.url}/health`, { cache: 'no-store' })
+      .then((r) => (r.ok ? (depth.healthy = true) : Promise.reject(new Error(`HTTP ${r.status}`))))
+      .catch((err) => {
+        depth.error = err && err.message ? err.message : String(err);
+        ui.setStatus(`深度 API 連不上（${depth.url}）：請先在這個瀏覽器開該網址接受憑證，並確認手機與電腦在同一個網段`);
+      });
+  }
   let lostSince = 0;
   // 重新定位：放置時拍下參考畫面（放置點＋模型正前方一點），地圖重建後用平面單應性找回位置、朝向、大小
   const reloc = new Relocalizer();
