@@ -56,6 +56,27 @@
 
 做不到的部分：IMU 沒有放進 SLAM 的最佳化裡（要改 AlvaAR 的 C++ 重新編譯），所以快速移動時仍會追丟、沒有真實尺度；AlvaAR 仍是單執行緒、只用 CPU。AlvaAR 內建的 `findCameraPoseWithIMU` 只是直接拿手機姿態當旋轉、沒有真的融合，所以沒用。
 
+## AI 深度 API（真實尺度）
+
+`depth-server/` 是跑在本機 GPU 上的深度預測服務（Depth Anything V2 Metric 室內 Small，Apache-2.0）。網頁每約 1.5 秒送一張關鍵幀與平面上幾個點的位置，伺服器回傳那些點的公尺深度；網頁比較 SLAM 距離與公尺深度，得出「1 單位 = 幾公尺」，模型就以實際 30 公分高擺放。非同步、低頻率，伺服器慢或斷線都不影響追蹤。
+
+實測（RTX 3060 Ti）：伺服器推論約 35–45 ms，瀏覽器來回約 75 ms。
+
+```
+cd depth-server
+python -m venv .venv
+.venv\Scripts\pip install torch --index-url https://download.pytorch.org/whl/cu124
+.venv\Scripts\pip install -r requirements.txt
+.venv\Scripts\python server.py          # https://0.0.0.0:8765（用 ../certs 的自簽憑證）
+```
+
+手機使用：
+1. 先用手機開 `https://<這台電腦IP>:8765/`，略過憑證警告，看到「深度 API 運作中」。
+2. AR 網頁網址加 `?depth=https://<這台電腦IP>:8765`（會記住，`?depth=off` 關閉）。徽章會顯示「1 單位 = … m」。
+3. Windows 防火牆要允許 Python 的 8765 連接埠。
+
+對外開放：可在前面接 Cloudflare Tunnel（`DEPTH_NO_TLS=1` 讓伺服器改用 HTTP，由 Tunnel 提供 HTTPS），並設 `DEPTH_API_KEY`。Cloudflare Workers／Workers AI 本身不能跑這個模型（沒有 GPU 與 PyTorch，模型目錄也沒有深度模型）。
+
 ## 即時畫面／同步畫面（相機 SLAM）
 
 工具列的「即時畫面／同步畫面」按鈕可切換背景：
@@ -78,6 +99,9 @@ js/coverage-tiles.js  掃描時在平面上畫已收集資料的色塊
 js/pose-filter.js     顯示用姿態：陀螺儀預測旋轉、位置去抖動與預測
 js/fov-presets.js     相機視角來源：機型預設表、儲存與可信度
 js/fov-calibration.js 原地轉動校正視角
+js/depth-scale.js     呼叫 AI 深度 API，估計真實尺度
+depth-server/         AI 深度 API 伺服器（Python、GPU）
+alvaar-core/          修改過的 AlvaAR 核心原始碼（陀螺儀輔助），由 GitHub Actions 編譯
 js/xr-mode.js         WebXR 路線
 js/slam-mode.js       相機 SLAM 路線（相機、畫面裁切、Three.js 顯示）
 js/slam-worker.js     定位模組：唯一載入 AlvaAR 的地方

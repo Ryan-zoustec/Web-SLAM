@@ -9,6 +9,7 @@ import { CoverageTiles } from './coverage-tiles.js';
 import { PosePredictor } from './pose-filter.js';
 import { loadFocal, saveFocal, presetFocal, describeFocal } from './fov-presets.js';
 import { runRotationCalibration } from './fov-calibration.js';
+import { DepthScale } from './depth-scale.js';
 
 const STATUS_TRACKING = 1;
 const STATUS_RESET = 2;
@@ -200,6 +201,9 @@ export async function startSlam(ui, opts = {}) {
   let core = 'legacy'; // 'sensors'：本專案修改過的 AlvaAR（陀螺儀輔助）；'legacy'：原版
   let lastSentImuQ = null; // 上一張送出畫面時的陀螺儀姿態（算兩幀之間的轉動量）
   let coasting = false; // 地圖重建期間：模型留在畫面上，靠陀螺儀維持
+  // 伺服器 AI 深度 → 真實尺度（有設定 ?depth= 才啟用）
+  const depth = new DepthScale(opts.depthUrl);
+  const MODEL_HEIGHT_M = 0.3; // 有真實尺度時，模型高 30 公分
   let pendingReplace = null; // 追蹤中斷後要自動放回的模型位置
   let resetCount = 0; // AlvaAR 重建地圖（追蹤中斷）的次數
   const HOLD_MS = 3000; // 追蹤短暫遺失時，靠陀螺儀維持顯示的時間
@@ -214,7 +218,7 @@ export async function startSlam(ui, opts = {}) {
   let coverage = new ScanCoverage(scanTarget);
   const fusion = new PlaneFusion();
   let calib = new FocalCalibrator();
-  const debug = (window.__slamDebug = { counts: {}, planes: { found: 0, none: 0 }, fusion, camera, slamCam, holder });
+  const debug = (window.__slamDebug = { counts: {}, planes: { found: 0, none: 0 }, fusion, camera, slamCam, holder, depth });
 
   const raycaster = new THREE.Raycaster();
   const tiles = new CoverageTiles(scene);
@@ -269,6 +273,7 @@ export async function startSlam(ui, opts = {}) {
     fusion.reset();
     coverage.reset();
     calib.samples.length = 0; // 新地圖的座標系不同，舊樣本不能再配對
+    depth.reset(); // 新地圖的尺度也不同
     upWorld = null;
     upSide.right = upSide.wrong = 0;
     tiles.clear();
@@ -281,7 +286,8 @@ export async function startSlam(ui, opts = {}) {
     const fps = slamMs > 0 ? Math.min(30, 1000 / Math.max(slamMs, 33)).toFixed(0) : '–';
     ui.setBadge(
       `${core === 'sensors' ? '陀螺儀核心' : '原版核心'} · ${mode} · 計算 ${slamMs.toFixed(0)} ms（約 ${fps} fps）· 中斷 ${resetCount} 次 · ${pw}×${ph} · ${vdeg}°（${calibInfo}）` +
-        (useBitmap ? ' · 快速取像' : '')
+        (useBitmap ? ' · 快速取像' : '') +
+        depth.describe()
     );
   }
 
@@ -429,6 +435,12 @@ export async function startSlam(ui, opts = {}) {
         }
       }
 
+      if (meta?.depthShot && fusion.ready) {
+        // 平面上的已知點：融合平面中心 + 最近幾次偵測到的平面中心（投到平面上）
+        const pts = [fusion.center.clone(), ...fusion.samples.slice(-10).map((x) => fusion.project(x.p))];
+        depth.request(slamCam, pts);
+      }
+
       if (phase === 'scan') {
         const fwd = new THREE.Vector3(0, 0, -1).applyQuaternion(slamCam.quaternion);
         const camUp = new THREE.Vector3(0, 1, 0).applyQuaternion(slamCam.quaternion);
@@ -514,7 +526,13 @@ export async function startSlam(ui, opts = {}) {
     // 找平面：掃描時每 3 幀一次；掃描完成後每 15 幀一次，只用來微調平面（減輕運算）
     const every = phase === 'scan' || phase === 'init' || phase === 'recover' ? 3 : 15;
     const findPlane = tracking && frameCount % every === 0;
-    pendingMeta = { imuQ: sensors.qReady ? sensors.q.clone() : null, t0, synced: syncMode };
+    // 深度 API：與這張 SLAM 畫面同一瞬間拍下，結果回來時用這一幀的姿態比對
+    let depthShot = false;
+    if (tracking && fusion.ready && depth.due(t0)) {
+      depth.capture(video, crop);
+      depthShot = true;
+    }
+    pendingMeta = { imuQ: sensors.qReady ? sensors.q.clone() : null, t0, synced: syncMode, depthShot };
     busy = true;
     const msg = { type: 'frame', findPlane, iterations: 120, wantPoints: phase === 'scan', sensors: sensorPacket() };
 
@@ -571,7 +589,8 @@ export async function startSlam(ui, opts = {}) {
 
   function place(point, cam = camera) {
     anchor.copy(point);
-    baseScale = cam.position.distanceTo(point) * 0.35;
+    // 有 AI 深度算出的真實尺度：模型高 30 公分；沒有：高約為相機到平面距離的 35%
+    baseScale = depth.scale ? MODEL_HEIGHT_M / depth.scale : cam.position.distanceTo(point) * 0.35;
     applyModelScale();
     holder.position.copy(point);
     holder.quaternion.setFromUnitVectors(Z, fusion.normal);
@@ -580,7 +599,7 @@ export async function startSlam(ui, opts = {}) {
     model.root.rotation.y = Math.atan2(local.x, local.z); // 面向使用者
     holder.visible = true;
     phase = 'placed';
-    ui.setStatus('已放置。點其他位置可移動模型');
+    ui.setStatus(depth.scale ? '已放置（實際高 30 公分）。點其他位置可移動模型' : '已放置。點其他位置可移動模型');
   }
 
   function loop(t) {
@@ -607,6 +626,15 @@ export async function startSlam(ui, opts = {}) {
         reticle.scale.setScalar(camera.position.distanceTo(hit) * 1.2);
         reticle.visible = true;
       } else reticle.visible = false;
+    }
+
+    if (phase === 'placed' && depth.scale) {
+      // 真實尺度估出來（或變得更準）後，模型大小平滑地調整成 30 公分
+      const target = MODEL_HEIGHT_M / depth.scale;
+      if (Math.abs(target - baseScale) > target * 0.01) {
+        baseScale += (target - baseScale) * 0.05;
+        applyModelScale();
+      }
     }
 
     if (phase === 'placed' && fusion.ready) {

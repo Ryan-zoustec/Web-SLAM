@@ -5,6 +5,7 @@
 //           ?sync 啟動即用同步畫面；?calibrate 重新做原地轉動校正；?video=URL 用影片代替相機測試
 import { isXRSupported, startXR } from './xr-mode.js';
 import { requestSensorPermission, startSensors } from './sensors.js';
+import { resolveDepthUrl } from './depth-scale.js';
 
 const $ = (id) => document.getElementById(id);
 const params = new URLSearchParams(location.search);
@@ -76,6 +77,7 @@ async function main() {
           recalibrate: params.has('calibrate'),
           bitmap: params.has('bitmap'), // 強制開快速取像（測 Safari 用）
           legacy: params.has('legacy'), // 用原版 AlvaAR 核心（比較用）
+          depthUrl: resolveDepthUrl(params), // AI 深度 API（?depth=https://… 設定一次會記住）
           noBitmap: params.has('nobitmap'), // 強制關快速取像
           scanDeg,
         });
