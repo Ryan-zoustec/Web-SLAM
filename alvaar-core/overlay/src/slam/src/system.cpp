@@ -140,6 +140,11 @@ int System::findCameraPoseWithSensors(int imageRGBADataPtr, int sensorDataPtr, i
     return findCameraPose(imageRGBADataPtr, posePtr);
 }
 
+void System::forceLost()
+{
+    visualFrontend_->forceLost();
+}
+
 int System::findPlane(int locationPtr, int numIterations)
 {
     cv::Mat mat = processPlane(mapManager_->getCurrentFrameMapPoints(), currFrame_->getTwc(), numIterations);
@@ -189,6 +194,12 @@ int System::processCameraPose(cv::Mat &image, double timestamp)
     if (!state_->slamReadyForInit_)
     {
         return 3;
+    }
+
+    // [Web-SLAM] lost but map kept: relocalizing (pose is not valid)
+    if (state_->slamLost_)
+    {
+        return 4;
     }
 
     return 1;

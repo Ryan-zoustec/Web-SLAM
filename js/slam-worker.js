@@ -66,7 +66,7 @@ self.onmessage = async (e) => {
       pixels = { data: new Uint8ClampedArray(m.buffer) };
     }
 
-    // 1 = 追蹤中、2 = 追蹤重設（地圖座標系已改變）、3 = 還在初始化
+    // 1 = 追蹤中、2 = 追蹤重設（地圖座標系已改變）、3 = 還在初始化、4 = 追丟但地圖保留、重新定位中（修改版核心）
     let status;
     let pose = null;
     if (core === 'sensors' && m.sensors) {
@@ -101,5 +101,10 @@ self.onmessage = async (e) => {
 
   if (m.type === 'reset') {
     alva.reset();
+  }
+
+  // 測試用：讓修改版核心進入「追丟、保留地圖、重新定位中」狀態
+  if (m.type === 'forceLost' && typeof alva.system.forceLost === 'function') {
+    alva.system.forceLost();
   }
 };

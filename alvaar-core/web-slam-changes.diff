@@ -1,18 +1,41 @@
 diff --git a/src/slam/src/embind.cpp b/src/slam/src/embind.cpp
-index 8b8c2ed..9ecb3f3 100755
+index 8b8c2ed..fe75946 100755
 --- a/src/slam/src/embind.cpp
 +++ b/src/slam/src/embind.cpp
-@@ -14,6 +14,7 @@ EMSCRIPTEN_BINDINGS(Module)
+@@ -14,6 +14,8 @@ EMSCRIPTEN_BINDINGS(Module)
          .function("reset", &System::reset)
          .function("findCameraPoseWithIMU", &System::findCameraPoseWithIMU, allow_raw_pointers())
          .function("findCameraPose", &System::findCameraPose, allow_raw_pointers())
 +        .function("findCameraPoseWithSensors", &System::findCameraPoseWithSensors, allow_raw_pointers())
          .function("findPlane", &System::findPlane)
++        .function("forceLost", &System::forceLost)
          .function("getFramePoints", &System::getFramePoints);
  }
 \ No newline at end of file
+diff --git a/src/slam/src/state.cpp b/src/slam/src/state.cpp
+index 20be30f..6e96333 100755
+--- a/src/slam/src/state.cpp
++++ b/src/slam/src/state.cpp
+@@ -15,4 +15,5 @@ void State::reset()
+ {
+     slamReadyForInit_ = false;
+     slamResetRequested_ = false;
++    slamLost_ = false;
+ }
+diff --git a/src/slam/src/state.hpp b/src/slam/src/state.hpp
+index a08e840..90a56ca 100755
+--- a/src/slam/src/state.hpp
++++ b/src/slam/src/state.hpp
+@@ -33,6 +33,7 @@ public:
+ 
+     bool slamReadyForInit_ = false;
+     bool slamResetRequested_ = false;
++    bool slamLost_ = false; // [Web-SLAM] tracking lost, map kept, relocalizing
+ 
+     float minAvgRotationParallax_ = 40.0;
+ 
 diff --git a/src/slam/src/system.cpp b/src/slam/src/system.cpp
-index 13be679..3cbd413 100755
+index 13be679..b89e70c 100755
 --- a/src/slam/src/system.cpp
 +++ b/src/slam/src/system.cpp
 @@ -1,6 +1,10 @@
@@ -26,7 +49,7 @@ index 13be679..3cbd413 100755
  
  System::System()
  {
-@@ -120,6 +124,22 @@ int System::findCameraPose(int imageRGBADataPtr, int posePtr)
+@@ -120,6 +124,27 @@ int System::findCameraPose(int imageRGBADataPtr, int posePtr)
      return status;
  }
  
@@ -46,10 +69,26 @@ index 13be679..3cbd413 100755
 +    return findCameraPose(imageRGBADataPtr, posePtr);
 +}
 +
++void System::forceLost()
++{
++    visualFrontend_->forceLost();
++}
++
  int System::findPlane(int locationPtr, int numIterations)
  {
      cv::Mat mat = processPlane(mapManager_->getCurrentFrameMapPoints(), currFrame_->getTwc(), numIterations);
-@@ -176,167 +196,147 @@ int System::processCameraPose(cv::Mat &image, double timestamp)
+@@ -171,172 +196,158 @@ int System::processCameraPose(cv::Mat &image, double timestamp)
+         return 3;
+     }
+ 
++    // [Web-SLAM] lost but map kept: relocalizing (pose is not valid)
++    if (state_->slamLost_)
++    {
++        return 4;
++    }
++
+     return 1;
+ }
  
  cv::Mat System::processPlane(std::vector<Eigen::Vector3d> mapPoints, Sophus::SE3d Twc, int numIterations)
  {
@@ -101,21 +140,21 @@ index 13be679..3cbd413 100755
 -        std::sample(indices.begin(), indices.end(), indicesPicked.begin(), 3, std::mt19937{std::random_device{}()});
 +    const long k = std::min<long>(numMapPoints - 1, std::max<long>((long) (0.2 * numMapPoints), 20));
 +    std::vector<double> dists(numMapPoints, 0.0);
-+
-+    double bestScore = 1e30;
-+    Eigen::Vector3d bestN = Eigen::Vector3d::Zero();
-+    double bestD = 0.0;
  
 -        cv::Mat u, w, vt;
 -        cv::Mat A(3, 4, CV_32F);
 -        A.col(3) = cv::Mat::ones(3, 1, CV_32F);
++    double bestScore = 1e30;
++    Eigen::Vector3d bestN = Eigen::Vector3d::Zero();
++    double bestD = 0.0;
+ 
+-        for (int i = 0; i < 3; i++)
 +    for (int it = 0; it < numIterations; it++)
 +    {
 +        const long i0 = pick(rng);
 +        const long i1 = pick(rng);
 +        const long i2 = pick(rng);
- 
--        for (int i = 0; i < 3; i++)
++
 +        if (i0 == i1 || i0 == i2 || i1 == i2)
          {
 -            A.row(i).colRange(0, 3) = points[indicesPicked[i]].t();
@@ -123,13 +162,13 @@ index 13be679..3cbd413 100755
          }
  
 -        cv::SVDecomp(A, w, u, vt, cv::SVD::MODIFY_A | cv::SVD::FULL_UV);
-+        Eigen::Vector3d n = (mapPoints[i1] - mapPoints[i0]).cross(mapPoints[i2] - mapPoints[i0]);
- 
+-
 -        const float a = vt.at<float>(3, 0);
 -        const float b = vt.at<float>(3, 1);
 -        const float c = vt.at<float>(3, 2);
 -        const float d = vt.at<float>(3, 3);
--
++        Eigen::Vector3d n = (mapPoints[i1] - mapPoints[i0]).cross(mapPoints[i2] - mapPoints[i0]);
+ 
 -        // Check if the plane is horizontal. Consider plane horizontal if angle between plane normal and z-axis is less than 5 deg
 -        const float angleThreshold = 5.0f * CV_PI / 180.0f;
 -        const cv::Vec3f normal(a, b, c);
@@ -151,10 +190,10 @@ index 13be679..3cbd413 100755
          }
  
 -        std::nth_element(dists.begin(), dists.begin() + std::max((int) (0.2 * numMapPoints), 20), dists.end());
--
--        const float medianDist = dists[std::max((int) (0.2 * numMapPoints), 20)];
 +        const double d = -n.dot(mapPoints[i0]);
  
+-        const float medianDist = dists[std::max((int) (0.2 * numMapPoints), 20)];
+-
 -        if (medianDist < bestDist)
 +        for (long i = 0; i < numMapPoints; i++)
          {
@@ -212,11 +251,11 @@ index 13be679..3cbd413 100755
 -    // Recompute plane with all points inliers
 -    cv::Mat planeCoefficientsMatrix = cv::Mat(numInliers, 4, CV_32F);
 -    planeCoefficientsMatrix.col(3) = cv::Mat::ones(numInliers, 1, CV_32F);
+-
+-    cv::Mat inliersOrigin = cv::Mat::zeros(3, 1, CV_32F);
 +    // Refine with PCA: normal = eigenvector of the smallest eigenvalue of the covariance
 +    Eigen::Vector3d centroid = Eigen::Vector3d::Zero();
  
--    cv::Mat inliersOrigin = cv::Mat::zeros(3, 1, CV_32F);
--
 -    for (int i = 0; i < numInliers; i++)
 +    for (const auto &p: inliers)
      {
@@ -227,16 +266,16 @@ index 13be679..3cbd413 100755
      }
  
 -    planeCoefficientsMatrix.resize(numInliers);
--
++    centroid /= (double) inliers.size();
+ 
 -    cv::Mat u, w, vt;
 -    cv::SVDecomp(planeCoefficientsMatrix, w, u, vt, cv::SVD::MODIFY_A | cv::SVD::FULL_UV);
-+    centroid /= (double) inliers.size();
++    Eigen::Matrix3d cov = Eigen::Matrix3d::Zero();
  
 -    float a = vt.at<float>(3, 0);
 -    float b = vt.at<float>(3, 1);
 -    float c = vt.at<float>(3, 2);
-+    Eigen::Matrix3d cov = Eigen::Matrix3d::Zero();
- 
+-
 -    inliersOrigin = inliersOrigin * (1.0f / numInliers);
 -    const float f = 1.0f / sqrt(a * a + b * b + c * c);
 +    for (const auto &p: inliers)
@@ -308,10 +347,10 @@ index 13be679..3cbd413 100755
      return planePose;
  }
 diff --git a/src/slam/src/system.hpp b/src/slam/src/system.hpp
-index 8d4a929..f60c9a8 100755
+index 8d4a929..137e83e 100755
 --- a/src/slam/src/system.hpp
 +++ b/src/slam/src/system.hpp
-@@ -33,6 +33,9 @@ public:
+@@ -33,8 +33,14 @@ public:
  
      int findCameraPose(int imageRGBADataPtr, int posePtr);
  
@@ -320,12 +359,34 @@ index 8d4a929..f60c9a8 100755
 +
      int findPlane(int locationPtr, int numIterations);
  
++    // [Web-SLAM] testing: force the relocalizing state
++    void forceLost();
++
      int getFramePoints(int pointsPtr);
+ 
+ private:
 diff --git a/src/slam/src/visual_frontend.cpp b/src/slam/src/visual_frontend.cpp
-index 1b714d2..154beaf 100755
+index 1b714d2..c82e8cb 100755
 --- a/src/slam/src/visual_frontend.cpp
 +++ b/src/slam/src/visual_frontend.cpp
-@@ -46,7 +46,21 @@ bool VisualFrontend::process(cv::Mat &image, double timestamp)
+@@ -1,6 +1,7 @@
+ #include "visual_frontend.hpp"
+ #include "multi_view_geometry.hpp"
+ #include <opencv2/video/tracking.hpp>
++#include <opencv2/features2d.hpp>
+ 
+ VisualFrontend::VisualFrontend(std::shared_ptr<State> state,
+                                std::shared_ptr<Frame> frame,
+@@ -16,6 +17,8 @@ VisualFrontend::VisualFrontend(std::shared_ptr<State> state,
+     cv::Size gridSize(state_->imgWidth_ / state_->claheTileSize_, state_->imgHeight_ / state_->claheTileSize_);
+ 
+     clahe_ = cv::createCLAHE(state_->claheContrastLimit_, gridSize);
++
++    relocExtractor_ = std::make_shared<FeatureExtractor>(state_->extractorMaxQuality_);
+ }
+ 
+ void VisualFrontend::track(cv::Mat &image, double timestamp)
+@@ -46,9 +49,59 @@ bool VisualFrontend::process(cv::Mat &image, double timestamp)
  
      // Apply motion model to predict current frame pose
      Sophus::SE3d Twc = currFrame_->getTwc();
@@ -346,8 +407,46 @@ index 1b714d2..154beaf 100755
 +
      currFrame_->setTwc(Twc);
  
++    // [Web-SLAM] Lost: the map is kept. Try to relocalize against it instead of rebuilding.
++    if (lost_)
++    {
++        lostFrames_++;
++
++        // Relocalization costs more than tracking: try every other frame
++        bool relocalized = false;
++        if (++relocSkip_ % 2 == 0)
++        {
++            relocalized = relocalize();
++        }
++
++        if (relocalized)
++        {
++            lost_ = false;
++            state_->slamLost_ = false;
++            lostFrames_ = 0;
++            poseFailedCounter_ = 0;
++            lastGoodTwc_ = currFrame_->getTwc();
++            motionModel_.reset();
++            motionModel_.updateMotionModel(currFrame_->getTwc(), timestamp);
++
++            // Create a keyframe at the recovered pose: the mapper then re-associates the
++            // local map points (matchingToLocalMap) and normal tracking continues.
++            return true;
++        }
++
++        // Give up after ~10 s (300 frames) and rebuild the map as before
++        if (lostFrames_ > 300)
++        {
++            state_->slamResetRequested_ = true;
++        }
++
++        return false;
++    }
++
      kltTrackingFromMotionPrior();
-@@ -76,6 +90,18 @@ bool VisualFrontend::process(cv::Mat &image, double timestamp)
+ 
+     if (!state_->slamReadyForInit_)
+@@ -76,6 +129,18 @@ bool VisualFrontend::process(cv::Mat &image, double timestamp)
      {
          bool success = computePose();
  
@@ -366,7 +465,7 @@ index 1b714d2..154beaf 100755
          if (!success)
          {
              if (state_->debug_)
-@@ -85,12 +111,51 @@ bool VisualFrontend::process(cv::Mat &image, double timestamp)
+@@ -85,12 +150,70 @@ bool VisualFrontend::process(cv::Mat &image, double timestamp)
  
              poseFailedCounter_++;
  
@@ -375,7 +474,7 @@ index 1b714d2..154beaf 100755
 +            // keyframe can re-associate local map points (matchingToLocalMap) and recover.
 +            // Translation is frozen while coasting (the last velocity would only add drift).
 +            if (hasGyroPrediction_)
-+            {
+             {
 +                coastTwc_ = Sophus::SE3d(gyroPredTwc_.so3(), poseFailedCounter_ == 1 ? lastGoodTwc_.translation() : coastTwc_.translation());
 +                currFrame_->setTwc(coastTwc_);
 +            }
@@ -385,7 +484,26 @@ index 1b714d2..154beaf 100755
 +            const int maxFailures = gyroValid_ ? 30 : 3;
 +
 +            if (poseFailedCounter_ > maxFailures)
-             {
++            {
++                // [Web-SLAM] Keep the map and relocalize, if there is a map worth keeping
++                int num3d = 0;
++                for (const auto &it: mapManager_->mapMapPoints_)
++                {
++                    if (it.second != nullptr && it.second->is3d_ && !it.second->desc_.empty())
++                    {
++                        num3d++;
++                    }
++                }
++
++                if (num3d >= 50)
++                {
++                    lost_ = true;
++                    state_->slamLost_ = true;
++                    lostFrames_ = 0;
++                    resetFrame();
++                    return false;
++                }
++
                  state_->slamResetRequested_ = true;
                  return false;
              }
@@ -419,7 +537,171 @@ index 1b714d2..154beaf 100755
  
          motionModel_.updateMotionModel(currFrame_->Twc_, timestamp);
  
-@@ -715,8 +780,20 @@ void VisualFrontend::resetFrame()
+@@ -416,6 +539,163 @@ bool VisualFrontend::computePose()
+     return true;
+ }
+ 
++bool VisualFrontend::relocalize()
++{
++    // 1. Map points with a 3D position and a descriptor
++    std::vector<int> mapPointIds;
++    std::vector<Eigen::Vector3d, Eigen::aligned_allocator<Eigen::Vector3d> > mapPointPos;
++    cv::Mat mapPointDesc;
++
++    for (const auto &it: mapManager_->mapMapPoints_)
++    {
++        const auto &mp = it.second;
++
++        if (mp == nullptr || !mp->is3d_ || mp->desc_.empty())
++        {
++            continue;
++        }
++
++        mapPointIds.push_back(it.first);
++        mapPointPos.push_back(mp->getPoint());
++        mapPointDesc.push_back(mp->desc_);
++    }
++
++    if (mapPointIds.size() < 30)
++    {
++        return false;
++    }
++
++    // 2. Features of the current image, described exactly like the map points (same ORB setup)
++    std::vector<cv::Point2f> points = relocExtractor_->detectFeaturePoints(
++            currImage_, std::max(20, state_->frameMaxCellSize_ / 2), std::vector<cv::Point2f>(), currFrame_->cameraCalibration_->roi_rect_);
++
++    if (points.size() < 30)
++    {
++        return false;
++    }
++
++    std::vector<cv::Mat> descs = relocExtractor_->describeFeaturePoints(currImage_, points);
++
++    std::vector<cv::Point2f> validPx;
++    cv::Mat queryDesc;
++
++    for (size_t i = 0; i < points.size() && i < descs.size(); i++)
++    {
++        if (!descs[i].empty())
++        {
++            validPx.push_back(points[i]);
++            queryDesc.push_back(descs[i]);
++        }
++    }
++
++    if (validPx.size() < 30)
++    {
++        return false;
++    }
++
++    // 3. Descriptor matching (Hamming, ratio test)
++    cv::BFMatcher matcher(cv::NORM_HAMMING);
++    std::vector<std::vector<cv::DMatch> > knn;
++    matcher.knnMatch(queryDesc, mapPointDesc, knn, 2);
++
++    const float maxDist = mapPointDesc.cols * 8 * 0.25f; // 25 % of the bits
++    const double fx = currFrame_->cameraCalibration_->fx_;
++    const double fy = currFrame_->cameraCalibration_->fy_;
++    const double cx = currFrame_->cameraCalibration_->cx_;
++    const double cy = currFrame_->cameraCalibration_->cy_;
++
++    std::vector<Eigen::Vector3d, Eigen::aligned_allocator<Eigen::Vector3d> > vbvs;
++    std::vector<Eigen::Vector3d, Eigen::aligned_allocator<Eigen::Vector3d> > vwpts;
++    std::vector<Eigen::Vector2d, Eigen::aligned_allocator<Eigen::Vector2d> > vkps;
++    std::vector<bool> usedMapPoint(mapPointIds.size(), false);
++
++    for (const auto &m: knn)
++    {
++        if (m.size() < 2 || m[0].distance > maxDist || m[0].distance > 0.8f * m[1].distance)
++        {
++            continue;
++        }
++
++        if (usedMapPoint[m[0].trainIdx])
++        {
++            continue;
++        }
++
++        usedMapPoint[m[0].trainIdx] = true;
++
++        const cv::Point2f unpx = currFrame_->cameraCalibration_->undistortImagePoint(validPx[m[0].queryIdx]);
++        vbvs.push_back(Eigen::Vector3d((unpx.x - cx) / fx, (unpx.y - cy) / fy, 1.0).normalized());
++        vkps.push_back(Eigen::Vector2d(unpx.x, unpx.y));
++        vwpts.push_back(mapPointPos[m[0].trainIdx]);
++    }
++
++    if (vwpts.size() < 15)
++    {
++        return false;
++    }
++
++    // 4. P3P RANSAC, then Ceres PnP refinement on the inliers
++    Sophus::SE3d Twc = currFrame_->getTwc();
++    std::vector<int> outliers;
++
++    bool ok = MultiViewGeometry::p3pRansac(vbvs, vwpts, 200, state_->multiViewRansacError_, false, true, fx, fy, Twc, outliers);
++
++    if (!ok || vwpts.size() - outliers.size() < 15 || Twc.translation().array().isNaN().any())
++    {
++        return false;
++    }
++
++    std::vector<Eigen::Vector2d, Eigen::aligned_allocator<Eigen::Vector2d> > inKps;
++    std::vector<Eigen::Vector3d, Eigen::aligned_allocator<Eigen::Vector3d> > inPts;
++    std::vector<bool> isOutlier(vwpts.size(), false);
++
++    for (const int idx: outliers)
++    {
++        isOutlier[idx] = true;
++    }
++
++    for (size_t i = 0; i < vwpts.size(); i++)
++    {
++        if (!isOutlier[i])
++        {
++            inKps.push_back(vkps[i]);
++            inPts.push_back(vwpts[i]);
++        }
++    }
++
++    std::vector<int> pnpOutliers;
++    ok = MultiViewGeometry::ceresPnP(inKps, inPts, Twc, 10, state_->robustCostThreshold_, true, state_->robustCostRefineWithL2_, fx, fy, cx, cy, pnpOutliers);
++
++    if (!ok || inPts.size() - pnpOutliers.size() < 15 || Twc.translation().array().isNaN().any())
++    {
++        return false;
++    }
++
++    // 5. With gyro: the recovered rotation must agree with the gyro-coasted rotation (~25 deg)
++    if (hasGyroPrediction_)
++    {
++        const double dAngle = (gyroPredTwc_.so3().inverse() * Twc.so3()).log().norm();
++
++        if (dAngle > 0.45)
++        {
++            return false;
++        }
++    }
++
++    currFrame_->setTwc(Twc);
++
++    // Let the mapper search all known map points around the recovered pose
++    currFrame_->localMapPointIds_.clear();
++    currFrame_->localMapPointIds_.insert(mapPointIds.begin(), mapPointIds.end());
++
++    if (state_->debug_)
++    {
++        std::cout << "- [Visual-Frontend]: Relocalized with " << inPts.size() - pnpOutliers.size() << " inliers" << std::endl;
++    }
++
++    return true;
++}
++
+ bool VisualFrontend::checkReadyForInit()
+ {
+     double avgComputedRotParallax = computeParallax(currFrame_->keyframeId_, false, true);
+@@ -715,8 +995,22 @@ void VisualFrontend::resetFrame()
      currFrame_->numOccupiedCells_ = 0;
  }
  
@@ -434,6 +716,8 @@ index 1b714d2..154beaf 100755
  void VisualFrontend::reset()
  {
 +    hasGyroPrediction_ = false;
++    lost_ = false;
++    lostFrames_ = 0;
 +    upWorld_.setZero();
 +    upWorldCount_ = 0;
 +
@@ -441,10 +725,10 @@ index 1b714d2..154beaf 100755
      prevImage_.release();
  
 diff --git a/src/slam/src/visual_frontend.hpp b/src/slam/src/visual_frontend.hpp
-index 2103066..92bc37c 100755
+index 2103066..ce6435a 100755
 --- a/src/slam/src/visual_frontend.hpp
 +++ b/src/slam/src/visual_frontend.hpp
-@@ -82,6 +82,16 @@ public:
+@@ -82,6 +82,28 @@ public:
  
      void reset();
  
@@ -456,12 +740,34 @@ index 2103066..92bc37c 100755
 +
 +    bool hasUpWorld() const { return upWorldCount_ > 0; }
 +
++    // [Web-SLAM] testing: enter the lost / relocalizing state as if tracking had failed
++    void forceLost()
++    {
++        if (state_->slamReadyForInit_)
++        {
++            lost_ = true;
++            state_->slamLost_ = true;
++            lostFrames_ = 0;
++            resetFrame();
++        }
++    }
++
 +    Eigen::Vector3d upWorld() const { return upWorld_.normalized(); }
 +
  private:
      bool process(cv::Mat &image, double timestamp);
  
-@@ -117,4 +127,16 @@ private:
+@@ -91,6 +113,9 @@ private:
+ 
+     bool computePose();
+ 
++    // [Web-SLAM] Relocalization against the existing map (ORB descriptors + P3P RANSAC + Ceres PnP)
++    bool relocalize();
++
+     // compute parallax (in px.) between current frame and the provided keyframe
+     float computeParallax(const int keyframeId, bool doUnRotate, bool doMedian);
+ 
+@@ -117,4 +142,22 @@ private:
  
      bool p3pReq_ = false;
      int poseFailedCounter_ = 0;
@@ -477,6 +783,12 @@ index 2103066..92bc37c 100755
 +    Eigen::Vector3d upCam_ = Eigen::Vector3d::Zero();
 +    Eigen::Vector3d upWorld_ = Eigen::Vector3d::Zero();
 +    int upWorldCount_ = 0;
++
++    // [Web-SLAM] relocalization state
++    bool lost_ = false;
++    int lostFrames_ = 0;
++    int relocSkip_ = 0;
++    std::shared_ptr<FeatureExtractor> relocExtractor_;
  };
 diff --git a/src/system.js b/src/system.js
 index 585ae9b..50b1be0 100644

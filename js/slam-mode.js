@@ -14,6 +14,7 @@ import { Relocalizer } from './relocalizer.js';
 
 const STATUS_TRACKING = 1;
 const STATUS_RESET = 2;
+const STATUS_RELOCALIZING = 4; // 修改版核心：追丟但地圖保留，正在重新定位
 const Z = new THREE.Vector3(0, 0, 1);
 
 // AlvaAR 座標 → Three.js 座標（同 AlvaAR 官方 alva_ar_three.js）
@@ -202,6 +203,9 @@ export async function startSlam(ui, opts = {}) {
   let core = 'legacy'; // 'sensors'：本專案修改過的 AlvaAR（陀螺儀輔助）；'legacy'：原版
   let lastSentImuQ = null; // 上一張送出畫面時的陀螺儀姿態（算兩幀之間的轉動量）
   let coasting = false; // 地圖重建期間：模型留在畫面上，靠陀螺儀維持
+  let relocalizing = false; // 核心正在對原地圖重新定位（地圖、平面、模型位置都還有效）
+  let relocalizeStart = 0;
+  let relocCount = 0; // 核心重新定位成功次數
   // 伺服器 AI 深度 → 真實尺度（有設定 ?depth= 才啟用）
   const depth = new DepthScale(opts.depthUrl);
   const MODEL_HEIGHT_M = 0.3; // 有真實尺度時，模型高 30 公分
@@ -368,6 +372,14 @@ export async function startSlam(ui, opts = {}) {
     if (phase === 'restarting') return;
 
     if (r.status === STATUS_TRACKING) {
+      if (relocalizing) {
+        // 核心在原地圖上找回相機位置：地圖、平面、模型都沒變，直接接續
+        relocalizing = false;
+        relocCount++;
+        debug.coreRelocs = relocCount;
+        predictor.reset();
+        if (phase === 'placed') ui.setStatus(`已在原地圖接回追蹤（${((performance.now() - relocalizeStart) / 1000).toFixed(1)} 秒）`);
+      }
       tracking = true;
       applyPose(r.pose, slamCam);
       slamCam.updateMatrixWorld();
@@ -456,7 +468,14 @@ export async function startSlam(ui, opts = {}) {
     } else {
       tracking = false;
       reticle.visible = false;
-      if (r.status === STATUS_RESET) {
+      if (r.status === STATUS_RELOCALIZING) {
+        if (!relocalizing) {
+          relocalizing = true;
+          relocalizeStart = performance.now();
+        }
+        ui.setStatus('追蹤遺失：地圖保留中，回到剛才看過的地方就會接回');
+      } else if (r.status === STATUS_RESET) {
+        relocalizing = false;
         resetCount++;
         mapEpoch++;
         debug.resets = resetCount;
@@ -674,7 +693,8 @@ export async function startSlam(ui, opts = {}) {
 
     // 追蹤短暫遺失：已放置的模型靠陀螺儀維持顯示一小段時間（類似 ARCore 的「受限追蹤」）
     const holding = lost && phase === 'placed' && sensors.qReady && now - lastTrackT < HOLD_MS;
-    model.root.visible = coasting || !lost || holding;
+    // 核心重新定位期間（地圖保留）：有陀螺儀就一直顯示模型，接回後位置本來就對
+    model.root.visible = coasting || !lost || holding || (relocalizing && sensors.qReady);
 
     if (tracking && fusion.ready && phase !== 'scan' && phase !== 'init') {
       // 瞄準圈：畫面中心射線 ∩ 融合平面
@@ -758,6 +778,8 @@ export async function startSlam(ui, opts = {}) {
   }
   const frameTimer = setInterval(sendFrame, 33);
   // 除錯用：模擬一次「追蹤中斷、地圖重建」（主控台呼叫 __slamDebug.simulateTrackingLoss()）
+  // 除錯用：讓修改版核心進入「追丟、保留地圖、重新定位中」（__slamDebug.simulateCoreLost()）
+  debug.simulateCoreLost = () => worker.postMessage({ type: 'forceLost' });
   debug.simulateTrackingLoss = () => {
     worker.postMessage({ type: 'reset' });
     onResult({ data: { type: 'result', status: STATUS_RESET, pose: null, plane: null, points: [], ms: 0 } });

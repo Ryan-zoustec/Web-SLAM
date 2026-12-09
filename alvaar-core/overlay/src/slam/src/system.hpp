@@ -38,6 +38,9 @@ public:
 
     int findPlane(int locationPtr, int numIterations);
 
+    // [Web-SLAM] testing: force the relocalizing state
+    void forceLost();
+
     int getFramePoints(int pointsPtr);
 
 private:

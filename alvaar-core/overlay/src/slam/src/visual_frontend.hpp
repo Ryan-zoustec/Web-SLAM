@@ -90,6 +90,18 @@ public:
 
     bool hasUpWorld() const { return upWorldCount_ > 0; }
 
+    // [Web-SLAM] testing: enter the lost / relocalizing state as if tracking had failed
+    void forceLost()
+    {
+        if (state_->slamReadyForInit_)
+        {
+            lost_ = true;
+            state_->slamLost_ = true;
+            lostFrames_ = 0;
+            resetFrame();
+        }
+    }
+
     Eigen::Vector3d upWorld() const { return upWorld_.normalized(); }
 
 private:
@@ -100,6 +112,9 @@ private:
     void kltTrackingFromMotionPrior();
 
     bool computePose();
+
+    // [Web-SLAM] Relocalization against the existing map (ORB descriptors + P3P RANSAC + Ceres PnP)
+    bool relocalize();
 
     // compute parallax (in px.) between current frame and the provided keyframe
     float computeParallax(const int keyframeId, bool doUnRotate, bool doMedian);
@@ -139,4 +154,10 @@ private:
     Eigen::Vector3d upCam_ = Eigen::Vector3d::Zero();
     Eigen::Vector3d upWorld_ = Eigen::Vector3d::Zero();
     int upWorldCount_ = 0;
+
+    // [Web-SLAM] relocalization state
+    bool lost_ = false;
+    int lostFrames_ = 0;
+    int relocSkip_ = 0;
+    std::shared_ptr<FeatureExtractor> relocExtractor_;
 };
