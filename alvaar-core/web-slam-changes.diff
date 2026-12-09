@@ -1,8 +1,8 @@
 diff --git a/src/slam/src/embind.cpp b/src/slam/src/embind.cpp
-index 8b8c2ed..61b72ec 100755
+index 8b8c2ed..5e4da56 100755
 --- a/src/slam/src/embind.cpp
 +++ b/src/slam/src/embind.cpp
-@@ -14,6 +14,10 @@ EMSCRIPTEN_BINDINGS(Module)
+@@ -14,6 +14,12 @@ EMSCRIPTEN_BINDINGS(Module)
          .function("reset", &System::reset)
          .function("findCameraPoseWithIMU", &System::findCameraPoseWithIMU, allow_raw_pointers())
          .function("findCameraPose", &System::findCameraPose, allow_raw_pointers())
@@ -11,6 +11,8 @@ index 8b8c2ed..61b72ec 100755
 +        .function("forceLost", &System::forceLost)
 +        .function("beginFrameExternal", &System::beginFrameExternal, allow_raw_pointers())
 +        .function("endFrameExternal", &System::endFrameExternal, allow_raw_pointers())
++        .function("getFrameKeypoints", &System::getFrameKeypoints, allow_raw_pointers())
++        .function("initFromDepth", &System::initFromDepth, allow_raw_pointers())
          .function("getFramePoints", &System::getFramePoints);
  }
 \ No newline at end of file
@@ -37,7 +39,7 @@ index a08e840..90a56ca 100755
      float minAvgRotationParallax_ = 40.0;
  
 diff --git a/src/slam/src/system.cpp b/src/slam/src/system.cpp
-index 13be679..1294d93 100755
+index 13be679..e8c1c5f 100755
 --- a/src/slam/src/system.cpp
 +++ b/src/slam/src/system.cpp
 @@ -1,6 +1,10 @@
@@ -51,7 +53,7 @@ index 13be679..1294d93 100755
  
  System::System()
  {
-@@ -120,6 +124,106 @@ int System::findCameraPose(int imageRGBADataPtr, int posePtr)
+@@ -120,6 +124,187 @@ int System::findCameraPose(int imageRGBADataPtr, int posePtr)
      return status;
  }
  
@@ -74,6 +76,87 @@ index 13be679..1294d93 100755
 +void System::forceLost()
 +{
 +    visualFrontend_->forceLost();
++}
++
++int System::getFrameKeypoints(int pointsPtr, int maxCount)
++{
++    auto *out = reinterpret_cast<float *>(pointsPtr);
++    int n = 0;
++
++    for (const auto &it: currFrame_->mapKeypoints_)
++    {
++        if (n >= maxCount)
++        {
++            break;
++        }
++
++        out[n * 3 + 0] = (float) it.first;
++        out[n * 3 + 1] = it.second.px_.x;
++        out[n * 3 + 2] = it.second.px_.y;
++        n++;
++    }
++
++    return n;
++}
++
++int System::initFromDepth(int dataPtr, int count)
++{
++    if (state_->slamReadyForInit_ || state_->slamResetRequested_)
++    {
++        return 0;
++    }
++
++    auto *d = reinterpret_cast<float *>(dataPtr);
++    const auto &cal = currFrame_->cameraCalibration_;
++
++    std::vector<std::pair<int, Eigen::Vector3d> > pts;
++    pts.reserve(count);
++
++    for (int i = 0; i < count; i++)
++    {
++        const int id = (int) d[i * 4 + 0];
++        const float depth = d[i * 4 + 3];
++
++        if (!(depth > 0.05f && depth < 20.0f))
++        {
++            continue;
++        }
++
++        // Only map points still observed by the current frame
++        if (!currFrame_->isObservingKeypoint(id))
++        {
++            continue;
++        }
++
++        auto mp = mapManager_->getMapPoint(id);
++
++        if (mp == nullptr)
++        {
++            continue;
++        }
++
++        const cv::Point2f unpx = cal->undistortImagePoint(cv::Point2f(d[i * 4 + 1], d[i * 4 + 2]));
++        const Eigen::Vector3d ray((unpx.x - cal->cx_) / cal->fx_, (unpx.y - cal->cy_) / cal->fy_, 1.0);
++        pts.emplace_back(id, ray * (double) depth); // camera frame = world frame (identity pose)
++    }
++
++    if (pts.size() < 40)
++    {
++        return 0;
++    }
++
++    for (const auto &p: pts)
++    {
++        mapManager_->updateMapPoint(p.first, p.second);
++    }
++
++    currFrame_->setTwc(Sophus::SE3d());
++    state_->slamReadyForInit_ = true;
++    visualFrontend_->depthInitialized();
++
++    std::cout << "- [System]: Initialized from depth with " << pts.size() << " points" << std::endl;
++
++    return (int) pts.size();
 +}
 +
 +int System::statusAfterFrame()
@@ -158,7 +241,7 @@ index 13be679..1294d93 100755
  int System::findPlane(int locationPtr, int numIterations)
  {
      cv::Mat mat = processPlane(mapManager_->getCurrentFrameMapPoints(), currFrame_->getTwc(), numIterations);
-@@ -171,172 +275,158 @@ int System::processCameraPose(cv::Mat &image, double timestamp)
+@@ -171,172 +356,158 @@ int System::processCameraPose(cv::Mat &image, double timestamp)
          return 3;
      }
  
@@ -221,14 +304,14 @@ index 13be679..1294d93 100755
 -        std::sample(indices.begin(), indices.end(), indicesPicked.begin(), 3, std::mt19937{std::random_device{}()});
 +    const long k = std::min<long>(numMapPoints - 1, std::max<long>((long) (0.2 * numMapPoints), 20));
 +    std::vector<double> dists(numMapPoints, 0.0);
++
++    double bestScore = 1e30;
++    Eigen::Vector3d bestN = Eigen::Vector3d::Zero();
++    double bestD = 0.0;
  
 -        cv::Mat u, w, vt;
 -        cv::Mat A(3, 4, CV_32F);
 -        A.col(3) = cv::Mat::ones(3, 1, CV_32F);
-+    double bestScore = 1e30;
-+    Eigen::Vector3d bestN = Eigen::Vector3d::Zero();
-+    double bestD = 0.0;
-+
 +    for (int it = 0; it < numIterations; it++)
 +    {
 +        const long i0 = pick(rng);
@@ -243,13 +326,13 @@ index 13be679..1294d93 100755
          }
  
 -        cv::SVDecomp(A, w, u, vt, cv::SVD::MODIFY_A | cv::SVD::FULL_UV);
--
++        Eigen::Vector3d n = (mapPoints[i1] - mapPoints[i0]).cross(mapPoints[i2] - mapPoints[i0]);
+ 
 -        const float a = vt.at<float>(3, 0);
 -        const float b = vt.at<float>(3, 1);
 -        const float c = vt.at<float>(3, 2);
 -        const float d = vt.at<float>(3, 3);
-+        Eigen::Vector3d n = (mapPoints[i1] - mapPoints[i0]).cross(mapPoints[i2] - mapPoints[i0]);
- 
+-
 -        // Check if the plane is horizontal. Consider plane horizontal if angle between plane normal and z-axis is less than 5 deg
 -        const float angleThreshold = 5.0f * CV_PI / 180.0f;
 -        const cv::Vec3f normal(a, b, c);
@@ -428,10 +511,10 @@ index 13be679..1294d93 100755
      return planePose;
  }
 diff --git a/src/slam/src/system.hpp b/src/slam/src/system.hpp
-index 8d4a929..0d8151e 100755
+index 8d4a929..0a1a9e7 100755
 --- a/src/slam/src/system.hpp
 +++ b/src/slam/src/system.hpp
-@@ -33,8 +33,23 @@ public:
+@@ -33,8 +33,32 @@ public:
  
      int findCameraPose(int imageRGBADataPtr, int posePtr);
  
@@ -452,10 +535,19 @@ index 8d4a929..0d8151e 100755
 +
 +    int endFrameExternal(int resultPtr, int count, int posePtr);
 +
++    // [Web-SLAM] Depth-assisted initialization (depth from an AI model, in meters).
++    // getFrameKeypoints: current frame keypoints as float[n*3] = [id, x, y]; returns n.
++    // initFromDepth: float[n*4] = [id, x, y, depth] measured on a recent frame (pixel position on that
++    //   frame); back-projects them with an identity pose, makes them 3D map points and marks the
++    //   map as initialized. Returns the number of points used (0 = not initialized).
++    int getFrameKeypoints(int pointsPtr, int maxCount);
++
++    int initFromDepth(int dataPtr, int count);
++
      int getFramePoints(int pointsPtr);
  
  private:
-@@ -42,6 +57,10 @@ private:
+@@ -42,6 +66,10 @@ private:
  
      int processCameraPose(cv::Mat &image, double timestamp);
  
@@ -970,10 +1062,10 @@ index 1b714d2..192e2c4 100755
      prevImage_.release();
  
 diff --git a/src/slam/src/visual_frontend.hpp b/src/slam/src/visual_frontend.hpp
-index 2103066..17197bc 100755
+index 2103066..e72998e 100755
 --- a/src/slam/src/visual_frontend.hpp
 +++ b/src/slam/src/visual_frontend.hpp
-@@ -82,15 +82,60 @@ public:
+@@ -82,15 +82,68 @@ public:
  
      void reset();
  
@@ -1000,6 +1092,14 @@ index 2103066..17197bc 100755
 +    void setSensorData(bool gyroValid, const Eigen::Quaterniond &gyroDelta, bool upValid, const Eigen::Vector3d &upCam);
 +
 +    bool hasUpWorld() const { return upWorldCount_ > 0; }
++
++    // [Web-SLAM] map was initialized from external depth: start tracking from a clean state
++    void depthInitialized()
++    {
++        motionModel_.reset();
++        poseFailedCounter_ = 0;
++        p3pReq_ = true; // first pose from P3P on the new 3D points
++    }
 +
 +    // [Web-SLAM] testing: enter the lost / relocalizing state as if tracking had failed
 +    void forceLost()
@@ -1034,7 +1134,7 @@ index 2103066..17197bc 100755
      // compute parallax (in px.) between current frame and the provided keyframe
      float computeParallax(const int keyframeId, bool doUnRotate, bool doMedian);
  
-@@ -117,4 +162,27 @@ private:
+@@ -117,4 +170,27 @@ private:
  
      bool p3pReq_ = false;
      int poseFailedCounter_ = 0;
@@ -1063,7 +1163,7 @@ index 2103066..17197bc 100755
 +    std::shared_ptr<FeatureExtractor> relocExtractor_;
  };
 diff --git a/src/system.js b/src/system.js
-index 585ae9b..39f98ac 100644
+index 585ae9b..54f4ada 100644
 --- a/src/system.js
 +++ b/src/system.js
 @@ -64,6 +64,10 @@ class AlvaAR
@@ -1077,7 +1177,7 @@ index 585ae9b..39f98ac 100644
          this.memImg = new SharedMemory( wasm.module, wasm.module.HEAPU8, width * height * 4 );
  
          this.system = new wasm.module.System();
-@@ -170,6 +174,47 @@ class AlvaAR
+@@ -170,6 +174,63 @@ class AlvaAR
          return null;
      }
  
@@ -1098,6 +1198,22 @@ index 585ae9b..39f98ac 100644
 +        }
 +
 +        return { done: false, count: r, requests: this.memReq.read( r * 5 ).slice() };
++    }
++
++    // [Web-SLAM] current frame keypoints: Float32Array [id, x, y] * n
++    getFrameKeypoints()
++    {
++        const n = this.system.getFrameKeypoints( this.memReq.ptr, this.maxExtPoints );
++        return this.memReq.read( n * 3 ).slice();
++    }
++
++    // [Web-SLAM] depth-assisted initialization. data = Float32Array [id, x, y, depthMeters] * n
++    // Returns the number of points used (0 = not initialized).
++    initFromDepth( data )
++    {
++        const n = Math.min( data.length / 4, this.maxExtPoints ) | 0;
++        this.memReq.heap.set( data.subarray( 0, n * 4 ) );
++        return this.system.initFromDepth( this.memReq.ptr, n );
 +    }
 +
 +    // [Web-SLAM] GPU optical flow, second half. results = Float32Array [x, y, ok] * count

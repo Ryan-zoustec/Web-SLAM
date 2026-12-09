@@ -145,6 +145,87 @@ void System::forceLost()
     visualFrontend_->forceLost();
 }
 
+int System::getFrameKeypoints(int pointsPtr, int maxCount)
+{
+    auto *out = reinterpret_cast<float *>(pointsPtr);
+    int n = 0;
+
+    for (const auto &it: currFrame_->mapKeypoints_)
+    {
+        if (n >= maxCount)
+        {
+            break;
+        }
+
+        out[n * 3 + 0] = (float) it.first;
+        out[n * 3 + 1] = it.second.px_.x;
+        out[n * 3 + 2] = it.second.px_.y;
+        n++;
+    }
+
+    return n;
+}
+
+int System::initFromDepth(int dataPtr, int count)
+{
+    if (state_->slamReadyForInit_ || state_->slamResetRequested_)
+    {
+        return 0;
+    }
+
+    auto *d = reinterpret_cast<float *>(dataPtr);
+    const auto &cal = currFrame_->cameraCalibration_;
+
+    std::vector<std::pair<int, Eigen::Vector3d> > pts;
+    pts.reserve(count);
+
+    for (int i = 0; i < count; i++)
+    {
+        const int id = (int) d[i * 4 + 0];
+        const float depth = d[i * 4 + 3];
+
+        if (!(depth > 0.05f && depth < 20.0f))
+        {
+            continue;
+        }
+
+        // Only map points still observed by the current frame
+        if (!currFrame_->isObservingKeypoint(id))
+        {
+            continue;
+        }
+
+        auto mp = mapManager_->getMapPoint(id);
+
+        if (mp == nullptr)
+        {
+            continue;
+        }
+
+        const cv::Point2f unpx = cal->undistortImagePoint(cv::Point2f(d[i * 4 + 1], d[i * 4 + 2]));
+        const Eigen::Vector3d ray((unpx.x - cal->cx_) / cal->fx_, (unpx.y - cal->cy_) / cal->fy_, 1.0);
+        pts.emplace_back(id, ray * (double) depth); // camera frame = world frame (identity pose)
+    }
+
+    if (pts.size() < 40)
+    {
+        return 0;
+    }
+
+    for (const auto &p: pts)
+    {
+        mapManager_->updateMapPoint(p.first, p.second);
+    }
+
+    currFrame_->setTwc(Sophus::SE3d());
+    state_->slamReadyForInit_ = true;
+    visualFrontend_->depthInitialized();
+
+    std::cout << "- [System]: Initialized from depth with " << pts.size() << " points" << std::endl;
+
+    return (int) pts.size();
+}
+
 int System::statusAfterFrame()
 {
     if (state_->slamResetRequested_)

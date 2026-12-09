@@ -106,6 +106,14 @@ public:
 
     bool hasUpWorld() const { return upWorldCount_ > 0; }
 
+    // [Web-SLAM] map was initialized from external depth: start tracking from a clean state
+    void depthInitialized()
+    {
+        motionModel_.reset();
+        poseFailedCounter_ = 0;
+        p3pReq_ = true; // first pose from P3P on the new 3D points
+    }
+
     // [Web-SLAM] testing: enter the lost / relocalizing state as if tracking had failed
     void forceLost()
     {

@@ -193,6 +193,22 @@ class AlvaAR
         return { done: false, count: r, requests: this.memReq.read( r * 5 ).slice() };
     }
 
+    // [Web-SLAM] current frame keypoints: Float32Array [id, x, y] * n
+    getFrameKeypoints()
+    {
+        const n = this.system.getFrameKeypoints( this.memReq.ptr, this.maxExtPoints );
+        return this.memReq.read( n * 3 ).slice();
+    }
+
+    // [Web-SLAM] depth-assisted initialization. data = Float32Array [id, x, y, depthMeters] * n
+    // Returns the number of points used (0 = not initialized).
+    initFromDepth( data )
+    {
+        const n = Math.min( data.length / 4, this.maxExtPoints ) | 0;
+        this.memReq.heap.set( data.subarray( 0, n * 4 ) );
+        return this.system.initFromDepth( this.memReq.ptr, n );
+    }
+
     // [Web-SLAM] GPU optical flow, second half. results = Float32Array [x, y, ok] * count
     endFrameExternal( results, count )
     {

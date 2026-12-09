@@ -50,6 +50,15 @@ public:
 
     int endFrameExternal(int resultPtr, int count, int posePtr);
 
+    // [Web-SLAM] Depth-assisted initialization (depth from an AI model, in meters).
+    // getFrameKeypoints: current frame keypoints as float[n*3] = [id, x, y]; returns n.
+    // initFromDepth: float[n*4] = [id, x, y, depth] measured on a recent frame (pixel position on that
+    //   frame); back-projects them with an identity pose, makes them 3D map points and marks the
+    //   map as initialized. Returns the number of points used (0 = not initialized).
+    int getFrameKeypoints(int pointsPtr, int maxCount);
+
+    int initFromDepth(int dataPtr, int count);
+
     int getFramePoints(int pointsPtr);
 
 private:
