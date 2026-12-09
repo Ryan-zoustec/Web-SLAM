@@ -375,12 +375,12 @@ export async function startSlam(ui, opts = {}) {
       const fNew = focal * ratio;
       const saved = saveFocal(toNorm(fNew), 'slam');
       if (saved) calibInfo = describeFocal(saved);
-      if (Math.abs(ratio - 1) > 0.08 && !recalibrated) {
+      if (saved && Math.abs(ratio - 1) > 0.08 && !recalibrated) { // 校正結果不合理（saved 為 null）就不採用
         // 差太多：用新的焦距重開 SLAM，掃描目標減半
         recalibrated = true;
         phase = 'restarting';
         ui.scan.set(0, '已校正相機視角，重新啟動追蹤…', false);
-        await startEngine(alvaFovForFocal(pw, ph, fromNorm(saved ? saved.fNorm : toNorm(fNew))));
+        await startEngine(alvaFovForFocal(pw, ph, fromNorm(saved.fNorm)));
         coverage = new ScanCoverage(Math.min(scanTarget, 90));
         calib = new FocalCalibrator();
         resetMapState();

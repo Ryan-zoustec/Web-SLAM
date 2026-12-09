@@ -2,6 +2,7 @@
 // 原理：純轉動時，畫面整體平移量 Δx（像素）≈ 焦距 f × tan(轉動角 θ)。
 //   θ 由陀螺儀（裝置姿態）量得，Δx 由相鄰畫面的「欄亮度輪廓」互相關求出 → f = |Δx| / tan|θ|。
 // 不需要 SLAM，也不需要初始化，取多筆樣本的中位數。
+import { plausibleFocal } from './fov-presets.js';
 import { relativeRotation } from './sensors.js';
 
 const DEG = Math.PI / 180;
@@ -93,7 +94,7 @@ export function runRotationCalibration({ video, sensors, ui, minSamples = 20, ti
       const f = sorted[sorted.length >> 1];
       const fNorm = f / LONG;
       // 合理範圍：等效焦距約 15–42 mm
-      resolve(fNorm > 0.45 && fNorm < 1.2 ? { fNorm, samples: fs.length } : null);
+      resolve(plausibleFocal(fNorm) ? { fNorm, samples: fs.length } : null); // 不合理的結果不採用
     };
 
     ui.scan.show();

@@ -17,10 +17,16 @@ export const deviceKey = () => `${screen.width}x${screen.height}@${window.device
 const RANK = { preset: 0, slam: 1, rotation: 2, xr: 3 };
 const LABEL = { preset: '機型預設', slam: '掃描自我校正', rotation: '原地轉動校正', xr: 'ARCore 實測' };
 
+// 手機主鏡頭的合理範圍：焦距 ÷ 影像長邊 0.6–1.0（長邊視角約 53°–80°）。
+// 超出範圍的校正結果（例如 Android 實測被校成 88°）會讓 SLAM 幾何整個錯掉：尺度一直漂、追丟、接不回。
+export const FNORM_MIN = 0.6;
+export const FNORM_MAX = 1.0;
+export const plausibleFocal = (f) => Number.isFinite(f) && f >= FNORM_MIN && f <= FNORM_MAX;
+
 export function loadFocal() {
   try {
     const v = JSON.parse(localStorage.getItem(STORE_KEY) || '{}')[deviceKey()];
-    if (!v) return null;
+    if (!v || !plausibleFocal(v.fNorm)) return null; // 之前存錯的值直接丟掉，改用機型預設
     return { source: 'slam', ...v };
   } catch {
     return null;
@@ -29,6 +35,7 @@ export function loadFocal() {
 
 // 儲存：xr／rotation 直接覆蓋較低來源；同來源或 slam 微調時只往新值走一半、單次最多變 15%
 export function saveFocal(fNorm, source) {
+  if (!plausibleFocal(fNorm)) return null;
   try {
     const all = JSON.parse(localStorage.getItem(STORE_KEY) || '{}');
     const old = all[deviceKey()] ? { source: 'slam', ...all[deviceKey()] } : null;
