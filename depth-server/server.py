@@ -200,6 +200,19 @@ async def record_log(name: str, request: Request):
     return {"ok": True, "rows": len(rows)}
 
 
+@app.post("/record/{name}/file/{fname}")
+async def record_file(name: str, fname: str, request: Request):
+    """感測器錄影（capture.html）：整支影片與感測器紀錄。只收固定的檔名。"""
+    _lan_only(request)
+    if fname not in ("video.mp4", "video.webm", "capture.json"):
+        raise HTTPException(status_code=400, detail="bad file name")
+    data = await request.body()
+    if len(data) > 1_500_000_000:
+        raise HTTPException(status_code=413, detail="too large")
+    (_record_path(name) / fname).write_bytes(data)
+    return {"ok": True, "bytes": len(data)}
+
+
 @app.post("/record/{name}/done")
 async def record_done(name: str, request: Request):
     _lan_only(request)

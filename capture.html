@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>感測器錄影</title>
+<style>
+  html, body { margin: 0; height: 100%; background: #000; color: #eee; font-family: system-ui, sans-serif; overflow: hidden; }
+  video { position: fixed; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+  #panel { position: fixed; inset: 0; overflow: auto; background: #111; padding: 24px 20px; line-height: 1.6; z-index: 3; }
+  #panel > div { max-width: 520px; margin: 0 auto; }
+  h1 { font-size: 20px; margin: 0 0 8px; }
+  input { width: 100%; box-sizing: border-box; font-size: 15px; padding: 8px; border-radius: 6px; border: 1px solid #555; background: #222; color: #eee; }
+  button { font-size: 17px; padding: 12px 22px; border-radius: 10px; border: 0; background: #2d9c8a; color: #fff; }
+  .hint { color: #aaa; font-size: 14px; }
+  .warn { color: #f2b8b5; }
+  #hud { position: fixed; left: 8px; right: 8px; top: calc(env(safe-area-inset-top) + 8px); z-index: 2;
+         font: 12px/1.45 ui-monospace, Menlo, monospace; background: rgba(0,0,0,.55); padding: 8px 10px; border-radius: 10px; white-space: pre; }
+  #rec { position: fixed; left: 50%; bottom: calc(env(safe-area-inset-bottom) + 28px); transform: translateX(-50%); z-index: 2; }
+  #rec.on { background: #c0392b; }
+  #cross { position: fixed; left: 50%; top: 50%; width: 20px; height: 20px; margin: -10px 0 0 -10px; border: 2px solid #4fd1c5; border-radius: 50%; z-index: 2; }
+  #done { position: fixed; left: 8px; right: 8px; bottom: calc(env(safe-area-inset-bottom) + 96px); z-index: 2; background: rgba(0,0,0,.7); padding: 10px; border-radius: 10px; font-size: 14px; }
+  #done a { color: #4fd1c5; }
+</style>
+</head>
+<body>
+<video id="video" playsinline muted autoplay></video>
+<div id="hud" hidden></div>
+<div id="cross" hidden></div>
+<button id="rec" hidden>● 開始錄影</button>
+<div id="done" hidden></div>
+<div id="panel"><div>
+  <h1>感測器錄影（給 Web SLAM 測試用）</h1>
+  <p class="hint">用和 AR 程式相同的相機設定錄影，同時記錄陀螺儀、手機姿態、重力（每一筆都有時間），錄完傳到電腦。
+    電腦會用這些資料逐格重播，測試純轉動模式等功能。</p>
+  <p>伺服器（深度 API）：<input id="server" placeholder="https://192.168.0.141:8765"></p>
+  <p class="hint">第一次使用請先在這個瀏覽器開一次伺服器網址並接受憑證。傳不上去也沒關係，錄完可以直接下載。</p>
+  <p>名稱：<input id="name"></p>
+  <p><button id="start">開啟相機</button></p>
+  <p id="msg" class="hint"></p>
+  <p class="hint">建議拍法：先對著桌面左右平移幾秒，再原地轉一整圈、轉回桌面，最後再左右小移動幾秒。全程手機正拿。</p>
+</div></div>
+<script type="module" src="js/capture.js"></script>
+</body>
+</html>
