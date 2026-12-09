@@ -12,7 +12,8 @@ function requestSensorPermission() {
 
 const $ = (id) => document.getElementById(id);
 const KEY = 'webslam.recordServer';
-$('server').value = localStorage.getItem(KEY) || resolveDepthUrl(new URLSearchParams(location.search)) || '';
+$('server').value = localStorage.getItem(KEY) || resolveDepthUrl(new URLSearchParams(location.search)) || 'https://192.168.0.141:8765';
+let serverOk = null; // 開相機後檢查一次：true 已連線、false 連不上
 $('name').value = `cap-${new Date().toISOString().slice(5, 16).replace(/[-:T]/g, '')}`;
 
 const log = { ori: [], mot: [], frames: [], startT: null, stopT: null, settings: null, ua: navigator.userAgent, focal: null };
@@ -41,6 +42,10 @@ $('start').addEventListener('click', async () => {
     $('msg').className = 'warn';
     return;
   }
+  const srv = $('server').value.trim().replace(/\/+$/, '');
+  fetch(`${srv}/health`, { cache: 'no-store' })
+    .then((r) => (serverOk = r.ok))
+    .catch(() => (serverOk = false));
   const video = $('video');
   video.srcObject = stream;
   await video.play();
@@ -88,6 +93,7 @@ $('start').addEventListener('click', async () => {
       `姿態 α${f(o?.alpha)} β${f(o?.beta)} γ${f(o?.gamma)}  ${hz(rate.ori, now)} Hz\n` +
       `轉速 α${f(r?.alpha)} β${f(r?.beta)} γ${f(r?.gamma)} °/s  ${hz(rate.mot, now)} Hz\n` +
       `重力 x${f(g?.x, 2)} y${f(g?.y, 2)} z${f(g?.z, 2)}\n` +
+      `伺服器：${serverOk == null ? '檢查中…' : serverOk ? '已連線（錄完會自動上傳）' : '連不上 ⚠ 錄完要手動下載兩個檔案'}\n` +
       (recording ? `● 錄影中 ${((now - log.startT) / 1000).toFixed(1)} s · 畫面 ${log.frames.length} · 姿態 ${log.ori.length} · 動作 ${log.mot.length}` : '按下方按鈕開始錄影') +
       (!o || !m ? '\n⚠ 沒有收到感測器資料：iOS 請允許「動作與方向」' : '');
   }, 100);
@@ -156,6 +162,8 @@ async function finish(blob, mime) {
     a2.href = URL.createObjectURL(json);
     a2.download = `${name}.json`;
     a2.textContent = '下載感測器紀錄';
-    box.append(' ', a1, '　', a2, '（兩個都要傳給我）');
+    a2.textContent = '① 下載感測器紀錄（必要）';
+    a1.textContent = '② 下載影片';
+    box.append(' ', a2, '　', a1, '　兩個檔案都要傳給我');
   }
 }
