@@ -21,5 +21,6 @@ EMSCRIPTEN_BINDINGS(Module)
         .function("endFrameExternal", &System::endFrameExternal, allow_raw_pointers())
         .function("getFrameKeypoints", &System::getFrameKeypoints, allow_raw_pointers())
         .function("initFromDepth", &System::initFromDepth, allow_raw_pointers())
+        .function("rescaleMap", &System::rescaleMap)
         .function("getFramePoints", &System::getFramePoints);
 }

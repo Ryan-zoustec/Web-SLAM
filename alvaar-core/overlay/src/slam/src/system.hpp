@@ -59,6 +59,11 @@ public:
 
     int initFromDepth(int dataPtr, int count);
 
+    // [Web-SLAM] Continuous metric scale correction: multiply every map point, keyframe and the
+    // current camera position by s (about the world origin). Projections are unchanged, so tracking
+    // continues seamlessly; only the unit of the map changes. Returns 1 if applied.
+    int rescaleMap(double s);
+
     int getFramePoints(int pointsPtr);
 
 private:

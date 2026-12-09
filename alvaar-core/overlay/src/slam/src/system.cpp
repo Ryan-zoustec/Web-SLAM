@@ -226,6 +226,50 @@ int System::initFromDepth(int dataPtr, int count)
     return (int) pts.size();
 }
 
+int System::rescaleMap(double s)
+{
+    if (!(s > 0.2 && s < 5.0) || !state_->slamReadyForInit_)
+    {
+        return 0;
+    }
+
+    for (auto &it: mapManager_->mapMapPoints_)
+    {
+        auto &mp = it.second;
+
+        if (mp == nullptr)
+        {
+            continue;
+        }
+
+        if (mp->is3d_)
+        {
+            mp->point3d_ *= s;
+        }
+
+        // inverse depth anchored on a keyframe (used by bundle adjustment)
+        if (mp->invDepth_ > 0.)
+        {
+            mp->invDepth_ /= s;
+        }
+    }
+
+    auto scaled = [s](const Sophus::SE3d &T) { return Sophus::SE3d(T.so3(), T.translation() * s); };
+
+    for (auto &it: mapManager_->mapKeyframes_)
+    {
+        if (it.second != nullptr)
+        {
+            it.second->setTwc(scaled(it.second->getTwc()));
+        }
+    }
+
+    currFrame_->setTwc(scaled(currFrame_->getTwc()));
+    visualFrontend_->rescale(s);
+
+    return 1;
+}
+
 int System::statusAfterFrame()
 {
     if (state_->slamResetRequested_)

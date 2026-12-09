@@ -106,6 +106,16 @@ public:
 
     bool hasUpWorld() const { return upWorldCount_ > 0; }
 
+    // [Web-SLAM] the whole map was scaled by s (metric scale correction): scale the cached poses too
+    void rescale(double s)
+    {
+        auto scaled = [s](const Sophus::SE3d &T) { return Sophus::SE3d(T.so3(), T.translation() * s); };
+        lastGoodTwc_ = scaled(lastGoodTwc_);
+        coastTwc_ = scaled(coastTwc_);
+        gyroPredTwc_ = scaled(gyroPredTwc_);
+        motionModel_.reset(); // velocity was in the old scale
+    }
+
     // [Web-SLAM] map was initialized from external depth: start tracking from a clean state
     void depthInitialized()
     {

@@ -1,8 +1,8 @@
 diff --git a/src/slam/src/embind.cpp b/src/slam/src/embind.cpp
-index 8b8c2ed..5e4da56 100755
+index 8b8c2ed..905e460 100755
 --- a/src/slam/src/embind.cpp
 +++ b/src/slam/src/embind.cpp
-@@ -14,6 +14,12 @@ EMSCRIPTEN_BINDINGS(Module)
+@@ -14,6 +14,13 @@ EMSCRIPTEN_BINDINGS(Module)
          .function("reset", &System::reset)
          .function("findCameraPoseWithIMU", &System::findCameraPoseWithIMU, allow_raw_pointers())
          .function("findCameraPose", &System::findCameraPose, allow_raw_pointers())
@@ -13,6 +13,7 @@ index 8b8c2ed..5e4da56 100755
 +        .function("endFrameExternal", &System::endFrameExternal, allow_raw_pointers())
 +        .function("getFrameKeypoints", &System::getFrameKeypoints, allow_raw_pointers())
 +        .function("initFromDepth", &System::initFromDepth, allow_raw_pointers())
++        .function("rescaleMap", &System::rescaleMap)
          .function("getFramePoints", &System::getFramePoints);
  }
 \ No newline at end of file
@@ -39,7 +40,7 @@ index a08e840..90a56ca 100755
      float minAvgRotationParallax_ = 40.0;
  
 diff --git a/src/slam/src/system.cpp b/src/slam/src/system.cpp
-index 13be679..e8c1c5f 100755
+index 13be679..7e5a8c2 100755
 --- a/src/slam/src/system.cpp
 +++ b/src/slam/src/system.cpp
 @@ -1,6 +1,10 @@
@@ -53,7 +54,7 @@ index 13be679..e8c1c5f 100755
  
  System::System()
  {
-@@ -120,6 +124,187 @@ int System::findCameraPose(int imageRGBADataPtr, int posePtr)
+@@ -120,6 +124,231 @@ int System::findCameraPose(int imageRGBADataPtr, int posePtr)
      return status;
  }
  
@@ -159,6 +160,50 @@ index 13be679..e8c1c5f 100755
 +    return (int) pts.size();
 +}
 +
++int System::rescaleMap(double s)
++{
++    if (!(s > 0.2 && s < 5.0) || !state_->slamReadyForInit_)
++    {
++        return 0;
++    }
++
++    for (auto &it: mapManager_->mapMapPoints_)
++    {
++        auto &mp = it.second;
++
++        if (mp == nullptr)
++        {
++            continue;
++        }
++
++        if (mp->is3d_)
++        {
++            mp->point3d_ *= s;
++        }
++
++        // inverse depth anchored on a keyframe (used by bundle adjustment)
++        if (mp->invDepth_ > 0.)
++        {
++            mp->invDepth_ /= s;
++        }
++    }
++
++    auto scaled = [s](const Sophus::SE3d &T) { return Sophus::SE3d(T.so3(), T.translation() * s); };
++
++    for (auto &it: mapManager_->mapKeyframes_)
++    {
++        if (it.second != nullptr)
++        {
++            it.second->setTwc(scaled(it.second->getTwc()));
++        }
++    }
++
++    currFrame_->setTwc(scaled(currFrame_->getTwc()));
++    visualFrontend_->rescale(s);
++
++    return 1;
++}
++
 +int System::statusAfterFrame()
 +{
 +    if (state_->slamResetRequested_)
@@ -241,7 +286,7 @@ index 13be679..e8c1c5f 100755
  int System::findPlane(int locationPtr, int numIterations)
  {
      cv::Mat mat = processPlane(mapManager_->getCurrentFrameMapPoints(), currFrame_->getTwc(), numIterations);
-@@ -171,172 +356,158 @@ int System::processCameraPose(cv::Mat &image, double timestamp)
+@@ -171,172 +400,158 @@ int System::processCameraPose(cv::Mat &image, double timestamp)
          return 3;
      }
  
@@ -304,21 +349,21 @@ index 13be679..e8c1c5f 100755
 -        std::sample(indices.begin(), indices.end(), indicesPicked.begin(), 3, std::mt19937{std::random_device{}()});
 +    const long k = std::min<long>(numMapPoints - 1, std::max<long>((long) (0.2 * numMapPoints), 20));
 +    std::vector<double> dists(numMapPoints, 0.0);
-+
-+    double bestScore = 1e30;
-+    Eigen::Vector3d bestN = Eigen::Vector3d::Zero();
-+    double bestD = 0.0;
  
 -        cv::Mat u, w, vt;
 -        cv::Mat A(3, 4, CV_32F);
 -        A.col(3) = cv::Mat::ones(3, 1, CV_32F);
++    double bestScore = 1e30;
++    Eigen::Vector3d bestN = Eigen::Vector3d::Zero();
++    double bestD = 0.0;
+ 
+-        for (int i = 0; i < 3; i++)
 +    for (int it = 0; it < numIterations; it++)
 +    {
 +        const long i0 = pick(rng);
 +        const long i1 = pick(rng);
 +        const long i2 = pick(rng);
- 
--        for (int i = 0; i < 3; i++)
++
 +        if (i0 == i1 || i0 == i2 || i1 == i2)
          {
 -            A.row(i).colRange(0, 3) = points[indicesPicked[i]].t();
@@ -433,73 +478,71 @@ index 13be679..e8c1c5f 100755
 -
 -    cv::Mat u, w, vt;
 -    cv::SVDecomp(planeCoefficientsMatrix, w, u, vt, cv::SVD::MODIFY_A | cv::SVD::FULL_UV);
-+    centroid /= (double) inliers.size();
- 
+-
 -    float a = vt.at<float>(3, 0);
 -    float b = vt.at<float>(3, 1);
 -    float c = vt.at<float>(3, 2);
-+    Eigen::Matrix3d cov = Eigen::Matrix3d::Zero();
++    centroid /= (double) inliers.size();
  
 -    inliersOrigin = inliersOrigin * (1.0f / numInliers);
 -    const float f = 1.0f / sqrt(a * a + b * b + c * c);
++    Eigen::Matrix3d cov = Eigen::Matrix3d::Zero();
+ 
+-    // Convert cam pos from Eigen to CV Mat format
+-    cv::Mat camPose(4, 4, CV_32F);
+-    Utils::toPoseMat(Twc, camPose);
 +    for (const auto &p: inliers)
 +    {
 +        const Eigen::Vector3d q = p - centroid;
 +        cov += q * q.transpose();
 +    }
  
--    // Convert cam pos from Eigen to CV Mat format
--    cv::Mat camPose(4, 4, CV_32F);
--    Utils::toPoseMat(Twc, camPose);
-+    Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig(cov);
-+    Eigen::Vector3d n = eig.eigenvectors().col(0).normalized();
- 
 -    // Computes the camera center in world coordinates
 -    cv::Mat Oc = -camPose.colRange(0, 3).rowRange(0, 3).t() * camPose.rowRange(0, 3).col(3);
 -    cv::Mat mXC = Oc - inliersOrigin; //compute vector from the origin of the plane to the camera center
-+    if (hasUp && std::abs(n.dot(upW)) < cosMaxTilt)
-+    {
-+        n = bestN; // refinement drifted away from horizontal, keep the RANSAC normal
-+    }
++    Eigen::SelfAdjointEigenSolver<Eigen::Matrix3d> eig(cov);
++    Eigen::Vector3d n = eig.eigenvectors().col(0).normalized();
  
 -    if ((mXC.at<float>(0) * a + mXC.at<float>(1) * b + mXC.at<float>(2) * c) > 0)
-+    // Normal points to the camera side (camera center is Twc's translation)
-+    if (n.dot(Twc.translation() - centroid) < 0)
++    if (hasUp && std::abs(n.dot(upW)) < cosMaxTilt)
      {
 -        a = -a;
 -        b = -b;
 -        c = -c;
-+        n = -n;
++        n = bestN; // refinement drifted away from horizontal, keep the RANSAC normal
      }
  
 -    const float nx = a * f;
 -    const float ny = b * f;
 -    const float nz = c * f;
--
++    // Normal points to the camera side (camera center is Twc's translation)
++    if (n.dot(Twc.translation() - centroid) < 0)
++    {
++        n = -n;
++    }
+ 
 -    cv::Mat normal = (cv::Mat_<float>(3, 1) << nx, ny, nz);
 -    cv::Mat up = (cv::Mat_<float>(3, 1) << 1.0f, 0.0f, 0.0f);
 -    cv::Mat v = up.cross(normal);
 -    const float sa = cv::norm(v);
 -    const float ca = up.dot(normal);
 -    const float ang = atan2(sa, ca);
--
++    // Orthonormal basis [n, e1, e2]
++    Eigen::Vector3d ref = std::abs(n.x()) < 0.9 ? Eigen::Vector3d::UnitX() : Eigen::Vector3d::UnitY();
++    Eigen::Vector3d e1 = (ref - ref.dot(n) * n).normalized();
++    Eigen::Vector3d e2 = n.cross(e1);
+ 
 -    // Convert rotation vectors to rotation matrix
 -    cv::Mat R1;
 -    cv::Mat R2;
 -    cv::Rodrigues((v * ang / sa), R1);
 -    cv::Rodrigues(up, R2);
--
++    cv::Mat planePose = cv::Mat::eye(4, 4, CV_32F);
+ 
 -    cv::Mat planePose;
 -    planePose = cv::Mat::eye(4, 4, CV_32F);
 -    planePose.rowRange(0, 3).colRange(0, 3) = R1 * R2;      // rotation
 -    inliersOrigin.copyTo(planePose.col(3).rowRange(0, 3));  // translation
-+    // Orthonormal basis [n, e1, e2]
-+    Eigen::Vector3d ref = std::abs(n.x()) < 0.9 ? Eigen::Vector3d::UnitX() : Eigen::Vector3d::UnitY();
-+    Eigen::Vector3d e1 = (ref - ref.dot(n) * n).normalized();
-+    Eigen::Vector3d e2 = n.cross(e1);
-+
-+    cv::Mat planePose = cv::Mat::eye(4, 4, CV_32F);
-+
 +    for (int r = 0; r < 3; r++)
 +    {
 +        planePose.at<float>(r, 0) = (float) n(r);
@@ -511,10 +554,10 @@ index 13be679..e8c1c5f 100755
      return planePose;
  }
 diff --git a/src/slam/src/system.hpp b/src/slam/src/system.hpp
-index 8d4a929..0a1a9e7 100755
+index 8d4a929..8ed8dac 100755
 --- a/src/slam/src/system.hpp
 +++ b/src/slam/src/system.hpp
-@@ -33,8 +33,32 @@ public:
+@@ -33,8 +33,37 @@ public:
  
      int findCameraPose(int imageRGBADataPtr, int posePtr);
  
@@ -544,10 +587,15 @@ index 8d4a929..0a1a9e7 100755
 +
 +    int initFromDepth(int dataPtr, int count);
 +
++    // [Web-SLAM] Continuous metric scale correction: multiply every map point, keyframe and the
++    // current camera position by s (about the world origin). Projections are unchanged, so tracking
++    // continues seamlessly; only the unit of the map changes. Returns 1 if applied.
++    int rescaleMap(double s);
++
      int getFramePoints(int pointsPtr);
  
  private:
-@@ -42,6 +66,10 @@ private:
+@@ -42,6 +71,10 @@ private:
  
      int processCameraPose(cv::Mat &image, double timestamp);
  
@@ -1062,10 +1110,10 @@ index 1b714d2..192e2c4 100755
      prevImage_.release();
  
 diff --git a/src/slam/src/visual_frontend.hpp b/src/slam/src/visual_frontend.hpp
-index 2103066..e72998e 100755
+index 2103066..6f478a1 100755
 --- a/src/slam/src/visual_frontend.hpp
 +++ b/src/slam/src/visual_frontend.hpp
-@@ -82,15 +82,68 @@ public:
+@@ -82,15 +82,78 @@ public:
  
      void reset();
  
@@ -1092,6 +1140,16 @@ index 2103066..e72998e 100755
 +    void setSensorData(bool gyroValid, const Eigen::Quaterniond &gyroDelta, bool upValid, const Eigen::Vector3d &upCam);
 +
 +    bool hasUpWorld() const { return upWorldCount_ > 0; }
++
++    // [Web-SLAM] the whole map was scaled by s (metric scale correction): scale the cached poses too
++    void rescale(double s)
++    {
++        auto scaled = [s](const Sophus::SE3d &T) { return Sophus::SE3d(T.so3(), T.translation() * s); };
++        lastGoodTwc_ = scaled(lastGoodTwc_);
++        coastTwc_ = scaled(coastTwc_);
++        gyroPredTwc_ = scaled(gyroPredTwc_);
++        motionModel_.reset(); // velocity was in the old scale
++    }
 +
 +    // [Web-SLAM] map was initialized from external depth: start tracking from a clean state
 +    void depthInitialized()
@@ -1134,7 +1192,7 @@ index 2103066..e72998e 100755
      // compute parallax (in px.) between current frame and the provided keyframe
      float computeParallax(const int keyframeId, bool doUnRotate, bool doMedian);
  
-@@ -117,4 +170,27 @@ private:
+@@ -117,4 +180,27 @@ private:
  
      bool p3pReq_ = false;
      int poseFailedCounter_ = 0;
