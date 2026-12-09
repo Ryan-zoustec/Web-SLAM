@@ -56,6 +56,8 @@ jobs:
           sed -i 's#^  python #  python3 #' build.sh
           sed -i 's#-march=native##g' build.sh
           sed -i 's#emmake make -j install#emmake make -j4 install#g' build.sh
+          # AlvaAR repo 裡的 Eigen 少了這個測試腳本範本，CMake 設定階段會失敗；只是測試用，補空檔即可
+          touch eigen/scripts/buildtests.in
           bash -e build.sh
           ls build
 
