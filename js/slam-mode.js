@@ -61,8 +61,7 @@ async function openVideo(opts) {
   } else {
     video.srcObject = await navigator.mediaDevices.getUserMedia({
       audio: false,
-      // 每秒畫格數盡量拉到 60（手機支援時）：兩幀之間移動量變小，快速移動時較不易追丟
-      video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 }, frameRate: { ideal: 60 } },
+      video: { facingMode: { ideal: 'environment' }, width: { ideal: 1280 }, height: { ideal: 720 } },
     });
   }
 
@@ -732,19 +731,18 @@ export async function startSlam(ui, opts = {}) {
     let fitted = false;
 
     if (!opts.keepRefs && world === 'sandbox') {
-      // 面錨點：沙盒自動貼合掃描過的平面範圍（中心、方向、長寬），而不是只放在點擊位置
-      const region = tiles.regionBox();
-      let w;
-      let d;
+      // 面錨點：以點擊位置為中心，方向與長寬比取自點擊點附近掃描過的平面範圍。
+      // 大小限制在「相機到點擊點距離」的 0.4–1 倍：掃描時物體、牆面上的特徵點也會投到平面上把範圍撐大，
+      // 而大面積對平面傾角誤差非常敏感（邊緣會浮起或陷下），不能讓沙盒無限放大。
+      const dist = cam.position.distanceTo(point);
+      const region = tiles.regionBox(2, point, dist * 1.2);
+      let w = dist * 0.6;
+      let d = w * 0.7;
       if (region && region.sizeMajor > 0 && region.sizeMinor > 0) {
-        w = region.sizeMajor * 0.92;
-        d = region.sizeMinor * 0.92;
-        center = fusion.project(region.center);
+        w = THREE.MathUtils.clamp(region.sizeMajor * 0.92, dist * 0.4, dist * 1.0);
+        d = THREE.MathUtils.clamp(region.sizeMinor * 0.92, w * 0.4, w);
         yawDir = region.axisMinor.clone();
         fitted = true;
-      } else {
-        w = cam.position.distanceTo(point) * 0.6;
-        d = w * 0.7;
       }
       setContent(createSandbox(d / w));
       opts = { ...opts, totalScale: w * userScale };

@@ -139,7 +139,7 @@ export async function startXR(ui, opts = {}) {
 
     if (world === 'sandbox') {
       // 面錨點：沙盒自動貼合掃描過的平面範圍（WebXR 的 local 空間 Y 軸朝上，水平面可直接用平移）
-      const region = tiles.regionBox(1);
+      const region = tiles.regionBox(1, new THREE.Vector3().setFromMatrixPosition(hitM), 1.5);
       const hitPos = new THREE.Vector3().setFromMatrixPosition(hitM);
       let w = 0.5;
       let d = 0.35;

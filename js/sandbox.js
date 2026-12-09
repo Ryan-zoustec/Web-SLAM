@@ -22,7 +22,7 @@ export function createSandbox(aspect = 1) {
     return m;
   };
 
-  const H = 0.06; // 土層厚度
+  const H = 0.03; // 土層厚度（薄一點，貼地感較好）
 
   // 接收陰影的透明地面（比沙盒稍大，讓沙盒投影落在真實桌面上）
   const catcher = new THREE.Mesh(new THREE.PlaneGeometry(1.4, a + 0.4), new THREE.ShadowMaterial({ opacity: 0.35 }));

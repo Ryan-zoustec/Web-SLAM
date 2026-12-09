@@ -84,11 +84,18 @@ export class CoverageTiles {
 
   // 掃描過的平面範圍：用有資料的格子做 PCA 得到主方向，再取 5%–95% 分位數當長寬（擋掉零星雜點）。
   // 回傳 { center, axisMajor, axisMinor, sizeMajor, sizeMinor }（世界座標），格子太少回傳 null
-  regionBox(minCount = 2) {
+  // near / radius（選用）：只用離 near 這個世界座標點 radius 以內的格子（避免遠處物體、牆面的投影把範圍撐大）
+  regionBox(minCount = 2, near = null, radius = Infinity) {
     const f = this.frame;
     if (!f) return null;
-    let cells = [...this.cells.values()].filter((c) => c.n >= minCount);
-    if (cells.length < 8) cells = [...this.cells.values()];
+    const inRange = (c) => {
+      if (!near) return true;
+      const p = f.origin.clone().addScaledVector(f.e1, (c.i + 0.5) * f.cell).addScaledVector(f.e2, (c.j + 0.5) * f.cell);
+      return p.distanceTo(near) <= radius;
+    };
+    const all = [...this.cells.values()].filter(inRange);
+    let cells = all.filter((c) => c.n >= minCount);
+    if (cells.length < 8) cells = all;
     if (cells.length < 8) return null;
     const pts = cells.map((c) => [(c.i + 0.5) * f.cell, (c.j + 0.5) * f.cell]);
     const mx = pts.reduce((s, p) => s + p[0], 0) / pts.length;
