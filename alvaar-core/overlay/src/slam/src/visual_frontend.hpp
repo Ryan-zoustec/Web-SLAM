@@ -113,6 +113,7 @@ public:
         lastGoodTwc_ = scaled(lastGoodTwc_);
         coastTwc_ = scaled(coastTwc_);
         gyroPredTwc_ = scaled(gyroPredTwc_);
+        pureRotT_ *= s;
         motionModel_.reset(); // velocity was in the old scale
     }
 
@@ -188,6 +189,14 @@ private:
     Sophus::SE3d gyroPredTwc_;
     Sophus::SE3d lastGoodTwc_;
     Sophus::SE3d coastTwc_;
+
+    // [Web-SLAM] pure rotation (turning in place): no parallax, so no new keyframes / triangulation,
+    // translation locked to where the turn started, rotation from tracking or the gyro
+    bool pureRotation_ = false;
+    int pureRotCount_ = 0;
+    Eigen::Vector3d pureRotT_ = Eigen::Vector3d::Zero();
+    void updatePureRotation(bool success);
+
     bool upValid_ = false;
     Eigen::Vector3d upCam_ = Eigen::Vector3d::Zero();
     Eigen::Vector3d upWorld_ = Eigen::Vector3d::Zero();

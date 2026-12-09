@@ -757,7 +757,7 @@ index 8d4a929..6797a5f 100755
      std::shared_ptr<Frame> currFrame_;
      std::shared_ptr<CameraCalibration> cameraCalibration_;
 diff --git a/src/slam/src/visual_frontend.cpp b/src/slam/src/visual_frontend.cpp
-index 1b714d2..192e2c4 100755
+index 1b714d2..3238be5 100755
 --- a/src/slam/src/visual_frontend.cpp
 +++ b/src/slam/src/visual_frontend.cpp
 @@ -1,6 +1,7 @@
@@ -782,7 +782,7 @@ index 1b714d2..192e2c4 100755
 +    externalKlt_ = false;
 +    finishFrame(image, process(image, timestamp));
 +}
- 
++
 +bool VisualFrontend::process(cv::Mat &image, double timestamp)
 +{
 +    const int head = processHead(image, timestamp);
@@ -791,7 +791,7 @@ index 1b714d2..192e2c4 100755
 +    {
 +        return head == 1;
 +    }
-+
+ 
 +    kltTrackingFromMotionPrior();
 +
 +    return processTail(timestamp);
@@ -930,7 +930,7 @@ index 1b714d2..192e2c4 100755
 +    if (lost_)
 +    {
 +        lostFrames_++;
-+
+ 
 +        // Relocalization costs more than tracking: try every other frame
 +        bool relocalized = false;
 +        if (++relocSkip_ % 2 == 0)
@@ -964,7 +964,7 @@ index 1b714d2..192e2c4 100755
 +
 +    return 2;
 +}
- 
++
 +bool VisualFrontend::processTail(double timestamp)
 +{
      if (!state_->slamReadyForInit_)
@@ -989,7 +989,7 @@ index 1b714d2..192e2c4 100755
          if (!success)
          {
              if (state_->debug_)
-@@ -85,12 +259,70 @@ bool VisualFrontend::process(cv::Mat &image, double timestamp)
+@@ -85,16 +259,92 @@ bool VisualFrontend::process(cv::Mat &image, double timestamp)
  
              poseFailedCounter_++;
  
@@ -1005,7 +1005,9 @@ index 1b714d2..192e2c4 100755
 +
 +            // [Web-SLAM] With gyro, keep trying to re-associate the map for ~1 s (30 frames)
 +            // before giving up and rebuilding the map. Without gyro keep the original limit.
-+            const int maxFailures = gyroValid_ ? 30 : 3;
++            // [Web-SLAM] While turning in place, the old map points leave the view: keep coasting on the gyro
++            // (translation locked) for up to ~8 s so the map is re-associated when the camera turns back.
++            const int maxFailures = gyroValid_ ? (pureRotation_ ? 240 : 30) : 3;
 +
 +            if (poseFailedCounter_ > maxFailures)
              {
@@ -1053,15 +1055,36 @@ index 1b714d2..192e2c4 100755
 +            }
 +        }
 +
-+        if (!success && hasGyroPrediction_)
++        // [Web-SLAM] Pure rotation: lock the translation and do not add keyframes (they would get
++        // zero-baseline, wrongly-placed points that later make translation look like no motion)
++        updatePureRotation(success);
++
++        if (pureRotation_)
 +        {
-+            // [Web-SLAM] While coasting, do not learn a velocity from the coasted pose
++            currFrame_->setTwc(Sophus::SE3d(currFrame_->getTwc().so3(), pureRotT_));
++
++            if (success)
++            {
++                lastGoodTwc_ = currFrame_->getTwc();
++            }
++
++            coastTwc_ = Sophus::SE3d(coastTwc_.so3(), pureRotT_);
++        }
++
++        if ((!success && hasGyroPrediction_) || pureRotation_)
++        {
++            // [Web-SLAM] While coasting or turning in place, do not learn a velocity
 +            motionModel_.reset();
 +        }
  
          motionModel_.updateMotionModel(currFrame_->Twc_, timestamp);
  
-@@ -416,6 +648,163 @@ bool VisualFrontend::computePose()
+-        bool keyFrameRequired = checkNewKeyframeRequired();
++        bool keyFrameRequired = pureRotation_ ? false : checkNewKeyframeRequired();
+ 
+         return keyFrameRequired;
+     }
+@@ -416,6 +666,163 @@ bool VisualFrontend::computePose()
      return true;
  }
  
@@ -1225,7 +1248,59 @@ index 1b714d2..192e2c4 100755
  bool VisualFrontend::checkReadyForInit()
  {
      double avgComputedRotParallax = computeParallax(currFrame_->keyframeId_, false, true);
-@@ -684,8 +1073,8 @@ void VisualFrontend::preprocessImage(cv::Mat &image)
+@@ -551,6 +958,51 @@ bool VisualFrontend::checkReadyForInit()
+     return true;
+ }
+ 
++void VisualFrontend::updatePureRotation(bool success)
++{
++    if (!gyroValid_ || !hasGyroPrediction_)
++    {
++        pureRotation_ = false;
++        pureRotCount_ = 0;
++        return;
++    }
++
++    auto kfIt = mapManager_->mapKeyframes_.find(currFrame_->keyframeId_);
++
++    if (kfIt == mapManager_->mapKeyframes_.end())
++    {
++        return;
++    }
++
++    // rotation since the keyframe, and the rotation-compensated (median) parallax: near zero when only turning
++    const Sophus::SE3d Tkf = kfIt->second->getTwc();
++    const double rotKf = (Tkf.so3().inverse() * currFrame_->getTwc().so3()).log().norm();
++    const double parallax = success ? computeParallax(currFrame_->keyframeId_, true, true) : 0.0;
++    const double thr = 0.006 * std::max(state_->imgWidth_, state_->imgHeight_); // ~4 px at 640
++
++    if (!pureRotation_)
++    {
++        if (success && rotKf > 0.09 && parallax < thr)
++        {
++            if (++pureRotCount_ >= 3)
++            {
++                pureRotation_ = true;
++                pureRotT_ = Tkf.translation(); // since the keyframe the camera has only turned
++            }
++        }
++        else
++        {
++            pureRotCount_ = 0;
++        }
++    }
++    else if (success && parallax > 2.5 * thr)
++    {
++        // the camera clearly moves again: back to normal tracking (and keyframes)
++        pureRotation_ = false;
++        pureRotCount_ = 0;
++    }
++}
++
+ bool VisualFrontend::checkNewKeyframeRequired()
+ {
+     // get prev keyframe
+@@ -684,8 +1136,8 @@ void VisualFrontend::preprocessImage(cv::Mat &image)
          currImage_ = image;
      }
  
@@ -1236,7 +1311,7 @@ index 1b714d2..192e2c4 100755
      {
          // If tracking from prev image, swap the pyramid
          if (!currPyramid_.empty())
-@@ -715,8 +1104,22 @@ void VisualFrontend::resetFrame()
+@@ -715,8 +1167,24 @@ void VisualFrontend::resetFrame()
      currFrame_->numOccupiedCells_ = 0;
  }
  
@@ -1251,6 +1326,8 @@ index 1b714d2..192e2c4 100755
  void VisualFrontend::reset()
  {
 +    hasGyroPrediction_ = false;
++    pureRotation_ = false;
++    pureRotCount_ = 0;
 +    lost_ = false;
 +    lostFrames_ = 0;
 +    upWorld_.setZero();
@@ -1260,10 +1337,10 @@ index 1b714d2..192e2c4 100755
      prevImage_.release();
  
 diff --git a/src/slam/src/visual_frontend.hpp b/src/slam/src/visual_frontend.hpp
-index 2103066..6f478a1 100755
+index 2103066..f79dfab 100755
 --- a/src/slam/src/visual_frontend.hpp
 +++ b/src/slam/src/visual_frontend.hpp
-@@ -82,15 +82,78 @@ public:
+@@ -82,15 +82,79 @@ public:
  
      void reset();
  
@@ -1298,6 +1375,7 @@ index 2103066..6f478a1 100755
 +        lastGoodTwc_ = scaled(lastGoodTwc_);
 +        coastTwc_ = scaled(coastTwc_);
 +        gyroPredTwc_ = scaled(gyroPredTwc_);
++        pureRotT_ *= s;
 +        motionModel_.reset(); // velocity was in the old scale
 +    }
 +
@@ -1342,7 +1420,7 @@ index 2103066..6f478a1 100755
      // compute parallax (in px.) between current frame and the provided keyframe
      float computeParallax(const int keyframeId, bool doUnRotate, bool doMedian);
  
-@@ -117,4 +180,27 @@ private:
+@@ -117,4 +181,35 @@ private:
  
      bool p3pReq_ = false;
      int poseFailedCounter_ = 0;
@@ -1354,6 +1432,14 @@ index 2103066..6f478a1 100755
 +    Sophus::SE3d gyroPredTwc_;
 +    Sophus::SE3d lastGoodTwc_;
 +    Sophus::SE3d coastTwc_;
++
++    // [Web-SLAM] pure rotation (turning in place): no parallax, so no new keyframes / triangulation,
++    // translation locked to where the turn started, rotation from tracking or the gyro
++    bool pureRotation_ = false;
++    int pureRotCount_ = 0;
++    Eigen::Vector3d pureRotT_ = Eigen::Vector3d::Zero();
++    void updatePureRotation(bool success);
++
 +    bool upValid_ = false;
 +    Eigen::Vector3d upCam_ = Eigen::Vector3d::Zero();
 +    Eigen::Vector3d upWorld_ = Eigen::Vector3d::Zero();

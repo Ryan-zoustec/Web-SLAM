@@ -270,7 +270,9 @@ bool VisualFrontend::processTail(double timestamp)
 
             // [Web-SLAM] With gyro, keep trying to re-associate the map for ~1 s (30 frames)
             // before giving up and rebuilding the map. Without gyro keep the original limit.
-            const int maxFailures = gyroValid_ ? 30 : 3;
+            // [Web-SLAM] While turning in place, the old map points leave the view: keep coasting on the gyro
+            // (translation locked) for up to ~8 s so the map is re-associated when the camera turns back.
+            const int maxFailures = gyroValid_ ? (pureRotation_ ? 240 : 30) : 3;
 
             if (poseFailedCounter_ > maxFailures)
             {
@@ -318,15 +320,31 @@ bool VisualFrontend::processTail(double timestamp)
             }
         }
 
-        if (!success && hasGyroPrediction_)
+        // [Web-SLAM] Pure rotation: lock the translation and do not add keyframes (they would get
+        // zero-baseline, wrongly-placed points that later make translation look like no motion)
+        updatePureRotation(success);
+
+        if (pureRotation_)
         {
-            // [Web-SLAM] While coasting, do not learn a velocity from the coasted pose
+            currFrame_->setTwc(Sophus::SE3d(currFrame_->getTwc().so3(), pureRotT_));
+
+            if (success)
+            {
+                lastGoodTwc_ = currFrame_->getTwc();
+            }
+
+            coastTwc_ = Sophus::SE3d(coastTwc_.so3(), pureRotT_);
+        }
+
+        if ((!success && hasGyroPrediction_) || pureRotation_)
+        {
+            // [Web-SLAM] While coasting or turning in place, do not learn a velocity
             motionModel_.reset();
         }
 
         motionModel_.updateMotionModel(currFrame_->Twc_, timestamp);
 
-        bool keyFrameRequired = checkNewKeyframeRequired();
+        bool keyFrameRequired = pureRotation_ ? false : checkNewKeyframeRequired();
 
         return keyFrameRequired;
     }
@@ -940,6 +958,51 @@ bool VisualFrontend::checkReadyForInit()
     return true;
 }
 
+void VisualFrontend::updatePureRotation(bool success)
+{
+    if (!gyroValid_ || !hasGyroPrediction_)
+    {
+        pureRotation_ = false;
+        pureRotCount_ = 0;
+        return;
+    }
+
+    auto kfIt = mapManager_->mapKeyframes_.find(currFrame_->keyframeId_);
+
+    if (kfIt == mapManager_->mapKeyframes_.end())
+    {
+        return;
+    }
+
+    // rotation since the keyframe, and the rotation-compensated (median) parallax: near zero when only turning
+    const Sophus::SE3d Tkf = kfIt->second->getTwc();
+    const double rotKf = (Tkf.so3().inverse() * currFrame_->getTwc().so3()).log().norm();
+    const double parallax = success ? computeParallax(currFrame_->keyframeId_, true, true) : 0.0;
+    const double thr = 0.006 * std::max(state_->imgWidth_, state_->imgHeight_); // ~4 px at 640
+
+    if (!pureRotation_)
+    {
+        if (success && rotKf > 0.09 && parallax < thr)
+        {
+            if (++pureRotCount_ >= 3)
+            {
+                pureRotation_ = true;
+                pureRotT_ = Tkf.translation(); // since the keyframe the camera has only turned
+            }
+        }
+        else
+        {
+            pureRotCount_ = 0;
+        }
+    }
+    else if (success && parallax > 2.5 * thr)
+    {
+        // the camera clearly moves again: back to normal tracking (and keyframes)
+        pureRotation_ = false;
+        pureRotCount_ = 0;
+    }
+}
+
 bool VisualFrontend::checkNewKeyframeRequired()
 {
     // get prev keyframe
@@ -1115,6 +1178,8 @@ void VisualFrontend::setSensorData(bool gyroValid, const Eigen::Quaterniond &gyr
 void VisualFrontend::reset()
 {
     hasGyroPrediction_ = false;
+    pureRotation_ = false;
+    pureRotCount_ = 0;
     lost_ = false;
     lostFrames_ = 0;
     upWorld_.setZero();
