@@ -66,12 +66,11 @@ $('start').addEventListener('click', async () => {
     depthRtt: depth.rtt ? Math.round(depth.rtt) : null,
   }));
   XR8.XrController.configure({ scale: absolute ? 'absolute' : 'responsive' });
-  XR8.Threejs.configure({ renderCameraTexture: true }); // 讓 three.js 拿得到相機材質（AI 深度的備用取像來源）
   XR8.addCameraPipelineModules([
     XR8.GlTextureRenderer.pipelineModule(), // 相機畫面
+    grabModule(), // 相機畫面畫完、three.js 還沒畫之前讀像素（給 AI 深度；只讀，不改任何繪圖狀態）
     XR8.Threejs.pipelineModule(), // three.js 場景
     XR8.XrController.pipelineModule(), // SLAM 追蹤
-    XR8.CameraPixelArray.pipelineModule({ luminance: false, maxDimension: 480 }), // 相機像素（給 AI 深度）
     sceneModule(),
   ]);
   const canvas = $('camerafeed');
@@ -105,12 +104,7 @@ function sceneModule() {
     onUpdate: ({ processCpuResult }) => {
       const { camera } = window.XR8.Threejs.xrScene();
       tel?.frame(true);
-      if (depth && !depth.debugKeys && processCpuResult) depth.debugKeys = Object.keys(processCpuResult).join(',') || '（無）';
-      const cpa = processCpuResult?.camerapixelarray;
-      depth?.maybeCapture(cpa && cpa.pixels ? cpa : readCameraTexture, camera, (x, y) => {
-        const h = hitAt(x, y); // 量尺度用：平面或特徵點都可以（都有 3D 位置）
-        return h ? h.position : null;
-      });
+      void processCpuResult;
       if (model) keepRealSize(camera);
       const hit = hitAt(0.5, 0.5);
       if (hit) {
@@ -130,31 +124,31 @@ function sceneModule() {
 
 const canvas = () => $('camerafeed');
 
-// 備用取像：把 8th Wall 提供給 three.js 的相機材質畫到小的 render target 再讀回像素（畫面方向、與顯示對齊）
-let rt = null;
-let quadScene = null;
-let quadCam = null;
-function readCameraTexture() {
-  const { renderer, cameraTexture } = window.XR8.Threejs.xrScene();
-  if (!renderer || !cameraTexture) return null;
-  const w = 360;
-  const h = Math.round((w * innerHeight) / innerWidth);
-  if (!rt || rt.width !== w || rt.height !== h) {
-    rt = new THREE.WebGLRenderTarget(w, h);
-    quadScene = new THREE.Scene();
-    quadCam = new THREE.OrthographicCamera(-1, 1, 1, -1, 0, 1);
-    quadScene.add(new THREE.Mesh(new THREE.PlaneGeometry(2, 2), new THREE.MeshBasicMaterial({ map: cameraTexture, depthTest: false })));
-  }
-  const prev = renderer.getRenderTarget();
-  renderer.setRenderTarget(rt);
-  renderer.render(quadScene, quadCam);
-  const buf = new Uint8Array(w * h * 4);
-  renderer.readRenderTargetPixels(rt, 0, 0, w, h, buf);
-  renderer.setRenderTarget(prev);
-  // readPixels 是由下往上：翻成由上往下
-  const pixels = new Uint8Array(w * h * 4);
-  for (let y = 0; y < h; y++) pixels.set(buf.subarray((h - 1 - y) * w * 4, (h - y) * w * 4), y * w * 4);
-  return { cols: w, rows: h, rowBytes: w * 4, pixels, displayAligned: true };
+// 取像模組：放在 GlTextureRenderer（畫相機）之後、Threejs（畫沙盒）之前，
+// onRender 時預設畫面上只有相機畫面，直接 readPixels 讀回（與螢幕完全對齊、不含沙盒），交給 AI 深度量測。
+function grabModule() {
+  let buf = null;
+  return {
+    name: 'depth-grab',
+    onRender: () => {
+      if (!depth || !depth.enabled || depth.busy || performance.now() - depth.lastShot < depth.intervalMs) return;
+      const { renderer, camera } = window.XR8.Threejs.xrScene();
+      if (!renderer || !camera) return;
+      const gl = renderer.getContext();
+      const w = gl.drawingBufferWidth;
+      const h = gl.drawingBufferHeight;
+      if (!buf || buf.length !== w * h * 4) buf = new Uint8Array(w * h * 4);
+      gl.bindFramebuffer(gl.FRAMEBUFFER, null);
+      gl.readPixels(0, 0, w, h, gl.RGBA, gl.UNSIGNED_BYTE, buf);
+      // readPixels 由下往上：翻成由上往下
+      const pixels = new Uint8Array(w * h * 4);
+      for (let y = 0; y < h; y++) pixels.set(buf.subarray((h - 1 - y) * w * 4, (h - y) * w * 4), y * w * 4);
+      depth.maybeCapture({ cols: w, rows: h, rowBytes: w * 4, pixels, displayAligned: true }, camera, (x, y) => {
+        const hh = hitAt(x, y); // 量尺度用：平面或特徵點都可以（都有 3D 位置）
+        return hh ? hh.position : null;
+      });
+    },
+  };
 }
 
 function hitAt(x, y, surfaceOnly = false) {
