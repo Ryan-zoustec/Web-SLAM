@@ -4,6 +4,7 @@
 import * as THREE from 'three';
 import { createSandbox } from './sandbox.js';
 import { EighthWallDepth } from './eighthwall-depth.js';
+import { VisualAnchor } from './eighthwall-anchor.js';
 import { Telemetry } from './telemetry.js';
 
 window.THREE = THREE; // 8th Wall 的 three.js 模組使用全域 THREE
@@ -27,6 +28,12 @@ let surfaceFix = true; // 定期以 hit-test 貼回 8th Wall 目前認為的平�
 let lastRehit = 0;
 let rehits = 0;
 let lastRehitCm = 0;
+// 視覺錨點：即時校正＋記住放置點（全部在裝置上）
+let anchor = null;
+let anchorOn = true;
+let pendingRef = null; // 下一格要拍的參考畫面 { save }
+let anchorTarget = null; // 通過把關的校正目標 { position, yaw, scale }
+const SANDBOX_POINTS = createSandbox(0.7).localPoints; // 控制點（記憶放回時還沒有模型也要用）
 
 function requestMotion() {
   const asks = [];
@@ -50,6 +57,11 @@ $('start').addEventListener('click', async () => {
   scaleMode = absolute ? '絕對尺度' : '相對尺度';
   // 不連深度 API（使用者決定）：只保留平面重新貼合
   depthFix = false;
+  anchorOn = $('anchorfix').checked;
+  if (anchorOn) {
+    anchor = new VisualAnchor();
+    if (anchor.saved) status('有記住的放置點：對準上次放沙盒的地方，會自動放回');
+  }
   surfaceFix = $('surfacefix').checked;
   const depthUrl = null;
   depth = new EighthWallDepth(depthUrl);
@@ -105,6 +117,7 @@ function sceneModule() {
       tel?.frame(true);
       void processCpuResult;
       if (model) keepRealSize(camera);
+      if (model) stepAnchor();
       const hit = hitAt(0.5, 0.5);
       if (hit) {
         reticle.position.copy(hit.position);
@@ -116,7 +129,7 @@ function sceneModule() {
         if (!model) status('慢慢移動手機，讓它看到桌面或地面');
       }
       if (model) model.update(performance.now() / 1000);
-      $('badge').textContent = `${scaleMode}${depth && depth.enabled ? ` · ${depth.describe()}` : ''}${realWidthM ? ` · 沙盒寬 ${(realWidthM * 100).toFixed(0)} cm` : ''}${rehits ? ` · 平面貼合 ${rehits} 次（上次 ${lastRehitCm.toFixed(1)} cm）` : ''}`;
+      $('badge').textContent = `${scaleMode}${depth && depth.enabled ? ` · ${depth.describe()}` : ''}${realWidthM ? ` · 沙盒寬 ${(realWidthM * 100).toFixed(0)} cm` : ''}${rehits ? ` · 平面貼合 ${rehits} 次（上次 ${lastRehitCm.toFixed(1)} cm）` : ''}${anchor ? ` · 錨點 ${anchor.refIds.length} 張、校正 ${anchor.fixes} 次${anchor.lastErrPct != null ? `（誤差 ${anchor.lastErrPct.toFixed(0)}%）` : ''}${anchor.saved ? ' · 已記住位置' : ''}` : ''}`;
     },
   };
 }
@@ -130,9 +143,12 @@ function grabModule() {
   return {
     name: 'depth-grab',
     onRender: () => {
-      if (!depth || !depth.enabled || depth.busy || performance.now() - depth.lastShot < depth.intervalMs) return;
       const { renderer, camera } = window.XR8.Threejs.xrScene();
       if (!renderer || !camera) return;
+      const wantDepth = depth && depth.enabled && !depth.busy && performance.now() - depth.lastShot >= depth.intervalMs;
+      const wantRef = anchor && pendingRef && model;
+      const wantCheck = anchor && !wantRef && (model ? anchor.wantCheck(model, holder, camera) : anchor.savedIds.length && reticle?.visible && anchor.wantCheck(null, null, camera));
+      if (!wantDepth && !wantRef && !wantCheck) return;
       const gl = renderer.getContext();
       const w = gl.drawingBufferWidth;
       const h = gl.drawingBufferHeight;
@@ -142,10 +158,23 @@ function grabModule() {
       // readPixels 由下往上：翻成由上往下
       const pixels = new Uint8Array(w * h * 4);
       for (let y = 0; y < h; y++) pixels.set(buf.subarray((h - 1 - y) * w * 4, (h - y) * w * 4), y * w * 4);
-      depth.maybeCapture({ cols: w, rows: h, rowBytes: w * 4, pixels, displayAligned: true }, camera, (x, y) => {
-        const hh = hitAt(x, y); // 量尺度用：平面或特徵點都可以（都有 3D 位置）
-        return hh ? hh.position : null;
-      });
+      if (wantRef) {
+        const cam = camera.clone();
+        cam.updateMatrixWorld();
+        model.root.updateMatrixWorld(true);
+        anchor.addReference(anchor.makeFrame(pixels, w, h), model, cam, { save: pendingRef.save });
+        pendingRef = null;
+      } else if (wantCheck) {
+        const planeY = model ? holder.position.y : reticle.position.y;
+        const ids = model ? anchor.refIds : anchor.savedIds;
+        anchor.check(anchor.makeFrame(pixels, w, h), model, camera, planeY, ids, (res, cam) => onAnchorResult(res, cam, planeY));
+      }
+      if (wantDepth) {
+        depth.maybeCapture({ cols: w, rows: h, rowBytes: w * 4, pixels, displayAligned: true }, camera, (x, y) => {
+          const hh = hitAt(x, y); // 量尺度用：平面或特徵點都可以（都有 3D 位置）
+          return hh ? hh.position : null;
+        });
+      }
     },
   };
 }
@@ -187,6 +216,67 @@ function place(hit) {
   realWidthM = depth && depth.scale ? baseScale * userScale * depth.scale : null;
   tel?.event('place', { engine: '8thwall', units: +(baseScale * userScale).toFixed(3), realWidthM: realWidthM ? +realWidthM.toFixed(3) : null });
   status(`沙盒已放置（${hitName(hit.type)}、${scaleMode}）· 點別處可移動`);
+  if (anchor) {
+    anchor.resetPlacement();
+    anchorTarget = null;
+    pendingRef = { save: true }; // 下一格拍放置當下的參考畫面（並記住）
+  }
+}
+
+// 比對結果：有模型 → 即時校正；還沒放 → 依記憶放回
+function onAnchorResult(res, cam, planeY) {
+  if (!res) return;
+  const pointsModel = model || { localPoints: SANDBOX_POINTS, root: null };
+  const f = anchor.fit(res, pointsModel, cam, planeY);
+  if (!f) return;
+  if (!model) {
+    // 記憶放回：連續兩次一致才放
+    const size = f.scale;
+    if (!anchor.agree(f, size)) return;
+    model = createSandbox(0.7);
+    holder.add(model.root);
+    userScale = anchor.saved?.userScale || 1;
+    baseScale = f.scale / userScale;
+    applyScale();
+    holder.position.copy(f.position);
+    holder.rotation.set(0, f.yaw, 0);
+    anchor.restored = true;
+    anchor.restoredFromSave = true;
+    anchor.refIds = [...anchor.savedIds];
+    anchor.savingStarted = true;
+    status('已依記憶放回上次的位置');
+    tel?.event('anchor_restore', { n: f.n });
+    return;
+  }
+  const size = baseScale * userScale;
+  const move = f.position.distanceTo(holder.position) / size;
+  const dyaw = Math.abs(Math.atan2(Math.sin(f.yaw - holder.rotation.y), Math.cos(f.yaw - holder.rotation.y)));
+  const ds = f.scale / size;
+  anchor.lastErrPct = move * 100;
+  if (move < 0.02 && dyaw < 0.02 && Math.abs(ds - 1) < 0.02) {
+    // 已對齊：從不同角度多存幾張可信參考畫面（前三張也記住）
+    if (anchor.refIds.length < 6) pendingRef = { save: anchor.refIds.length < 3 };
+    return;
+  }
+  if (move > 0.5 || dyaw > 0.35 || Math.abs(ds - 1) > 0.25) return; // 太離譜：多半比錯，不採用
+  if (!anchor.agree(f, size)) return;
+  anchorTarget = f;
+  anchor.fixes++;
+  tel?.event('anchor_fix', { movePct: +(move * 100).toFixed(1), yawDeg: +((dyaw * 180) / Math.PI).toFixed(1), scale: +ds.toFixed(3) });
+}
+
+// 每一格把沙盒往校正目標移一點（約 0.3 秒）
+function stepAnchor() {
+  const t = anchorTarget;
+  if (!t || !model) return;
+  const a = 0.08;
+  holder.position.lerp(t.position, a);
+  const dy = Math.atan2(Math.sin(t.yaw - holder.rotation.y), Math.cos(t.yaw - holder.rotation.y));
+  holder.rotation.y += dy * a;
+  const targetBase = t.scale / userScale;
+  baseScale += (targetBase - baseScale) * a;
+  applyScale();
+  if (holder.position.distanceTo(t.position) < baseScale * userScale * 0.005 && Math.abs(dy) < 0.005) anchorTarget = null;
 }
 
 // 每一格：(1) 依 AI 深度把沙盒維持在固定的實際大小；(2) 每 0.3 秒在沙盒中心的畫面位置做 hit-test，貼回目前的平面
@@ -223,11 +313,15 @@ function applyScale() {
 
 $('smaller').onclick = () => {
   userScale /= 1.25;
+  anchor?.setSavedUserScale(userScale);
+  if (anchorTarget) anchorTarget = null;
   if (realWidthM) realWidthM /= 1.25;
   applyScale();
 };
 $('bigger').onclick = () => {
   userScale *= 1.25;
+  anchor?.setSavedUserScale(userScale);
+  if (anchorTarget) anchorTarget = null;
   if (realWidthM) realWidthM *= 1.25;
   applyScale();
 };
@@ -239,4 +333,9 @@ $('recenter').onclick = () => {
     model = null;
   }
   status('已重新定位，請重新放置');
+};
+
+$('forget').onclick = () => {
+  anchor?.forget();
+  status('已忘記記住的位置');
 };
