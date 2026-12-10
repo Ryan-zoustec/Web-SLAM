@@ -5,7 +5,6 @@ import * as THREE from 'three';
 import { createSandbox } from './sandbox.js';
 import { EighthWallDepth } from './eighthwall-depth.js';
 import { Telemetry } from './telemetry.js';
-import { resolveDepthUrl } from './depth-scale.js';
 
 window.THREE = THREE; // 8th Wall 的 three.js 模組使用全域 THREE
 
@@ -49,10 +48,10 @@ $('start').addEventListener('click', async () => {
 
   const absolute = $('absolute').checked;
   scaleMode = absolute ? '絕對尺度' : '相對尺度';
-  depthFix = $('depthfix').checked;
+  // 不連深度 API（使用者決定）：只保留平面重新貼合
+  depthFix = false;
   surfaceFix = $('surfacefix').checked;
-  const depthUrl = $('depthurl').value.trim() || null;
-  if (depthUrl) localStorage.setItem('webslam.depthUrl.8w', depthUrl);
+  const depthUrl = null;
   depth = new EighthWallDepth(depthUrl);
   tel = new Telemetry(depthUrl);
   tel.setConfig({ engine: '8thwall', scale: absolute ? 'absolute' : 'responsive', depthFix, surfaceFix, video: false });
@@ -117,7 +116,7 @@ function sceneModule() {
         if (!model) status('慢慢移動手機，讓它看到桌面或地面');
       }
       if (model) model.update(performance.now() / 1000);
-      $('badge').textContent = `${scaleMode} · ${depth ? depth.describe() : ''}${realWidthM ? ` · 沙盒寬 ${(realWidthM * 100).toFixed(0)} cm` : ''}${rehits ? ` · 平面貼合 ${rehits} 次（上次 ${lastRehitCm.toFixed(1)} cm）` : ''}`;
+      $('badge').textContent = `${scaleMode}${depth && depth.enabled ? ` · ${depth.describe()}` : ''}${realWidthM ? ` · 沙盒寬 ${(realWidthM * 100).toFixed(0)} cm` : ''}${rehits ? ` · 平面貼合 ${rehits} 次（上次 ${lastRehitCm.toFixed(1)} cm）` : ''}`;
     },
   };
 }
@@ -232,7 +231,7 @@ $('bigger').onclick = () => {
   if (realWidthM) realWidthM *= 1.25;
   applyScale();
 };
-$('depthurl').value = localStorage.getItem('webslam.depthUrl.8w') || resolveDepthUrl(new URLSearchParams(location.search)) || 'https://192.168.0.141:8765';
+
 $('recenter').onclick = () => {
   window.XR8.XrController.recenter();
   if (model) {
