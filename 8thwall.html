@@ -5,7 +5,9 @@
 <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <title>沙盒 AR（8th Wall 版）</title>
 <!-- This product includes the XR Engine software developed by Niantic Spatial, Inc.
-     Copyright © 2026 Niantic Spatial, Inc. All rights reserved. License: https://github.com/8thwall/engine/blob/main/LICENSE -->
+     Copyright © 2026 Niantic Spatial, Inc. All rights reserved. License: https://github.com/8thwall/engine/blob/main/LICENSE
+     The XR Engine is provided "AS IS", without warranty of any kind, as set out in the disclaimer of warranties in that Agreement.
+     This product is not affiliated with, sponsored or endorsed by Niantic Spatial, Inc. -->
 <script src="https://cdn.jsdelivr.net/npm/@8thwall/engine-binary@1/dist/xr.js" async crossorigin="anonymous" data-preload-chunks="slam"></script>
 <script type="importmap">
 { "imports": { "three": "https://cdn.jsdelivr.net/npm/three@0.170.0/build/three.module.js" } }
@@ -25,6 +27,8 @@
   #bar button { background: rgba(0,0,0,.55); font-size: 15px; padding: 10px 16px; }
   #credit { position: fixed; left: 8px; bottom: calc(env(safe-area-inset-bottom) + 4px); z-index: 2; font-size: 10px; color: rgba(255,255,255,.6); }
   #credit a { color: inherit; }
+  #credit summary { cursor: pointer; list-style: none; }
+  #credit p { max-width: min(92vw, 520px); margin: 6px 0 0; padding: 8px 10px; background: rgba(0,0,0,.75); border-radius: 8px; font-size: 11px; line-height: 1.5; color: #fff; }
 </style>
 </head>
 <body>
@@ -35,7 +39,12 @@
   <button id="bigger">＋</button>
   <button id="recenter">重新定位</button>
 </div>
-<div id="credit">AR：8th Wall Engine © Niantic Spatial, Inc. · <a href="https://github.com/8thwall/engine/blob/main/LICENSE" target="_blank" rel="noopener">License</a></div>
+<details id="credit"><summary>AR：8th Wall Engine © 2026 Niantic Spatial, Inc. · 授權與免責聲明 ▸</summary>
+  <p>This product includes the XR Engine software developed by Niantic Spatial, Inc. Copyright © 2026 Niantic Spatial, Inc. All rights reserved.
+  The XR Engine is licensed under the 8th Wall Distributed Engine Binary License Agreement
+  (<a href="https://github.com/8thwall/engine/blob/main/LICENSE" target="_blank" rel="noopener">https://github.com/8thwall/engine/blob/main/LICENSE</a>)
+  and is provided "AS IS", without warranty of any kind, as set out in the disclaimer of warranties in that Agreement.
+  This product is not affiliated with, sponsored or endorsed by Niantic Spatial, Inc.</p></details>
 <div id="panel"><div>
   <h1>沙盒 AR（8th Wall 版）</h1>
   <p class="hint">用 8th Wall 引擎做空間追蹤（給 iPhone／iPad 用，Android 也能跑）。對著桌面或地面慢慢移動手機，
