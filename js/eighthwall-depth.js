@@ -18,6 +18,8 @@ export class EighthWallDepth {
     this.rtt = null;
     this.orientationWarn = false;
     this.canvas = document.createElement('canvas');
+    this.why = '等待畫面'; // 目前沒量的原因（顯示在狀態列）
+    this.sent = 0;
   }
 
   get enabled() {
@@ -26,10 +28,14 @@ export class EighthWallDepth {
 
   // 每一格呼叫：cpa = processCpuResult.camerapixelarray；hitTest(x, y) 回傳 8th Wall 世界座標或 null
   maybeCapture(cpa, camera, hitTest) {
-    if (!this.enabled || this.busy || !cpa || !cpa.pixels) return;
+    if (!this.enabled || this.busy) return;
     const now = performance.now();
     if (now - this.lastShot < this.intervalMs) return;
     this.lastShot = now;
+    if (!cpa || !cpa.pixels) {
+      this.why = '沒有收到相機像素';
+      return;
+    }
 
     const cols = cpa.cols;
     const rows = cpa.rows;
@@ -37,6 +43,7 @@ export class EighthWallDepth {
     if (portraitScreen !== rows > cols) {
       // 相機陣列方向和畫面不同（可能是橫的），座標換算會錯：先不量，畫面上提示
       this.orientationWarn = true;
+      this.why = `相機影像 ${cols}x${rows} 方向與畫面不同`;
       return;
     }
 
@@ -60,7 +67,12 @@ export class EighthWallDepth {
         pts.push({ u, v, zUnits });
       }
     }
-    if (pts.length < 2) return;
+    if (pts.length < 2) {
+      this.why = `打到的點太少（${pts.length}）`;
+      return;
+    }
+    this.why = '';
+    this.sent++;
 
     // 相機像素（RGBA）→ JPEG
     const c = this.canvas;
@@ -109,7 +121,7 @@ export class EighthWallDepth {
     if (!this.enabled) return '深度 API 未設定';
     if (this.error) return `深度 API 連不上（${this.error}）`;
     if (this.orientationWarn && !this.scale) return '相機影像方向與畫面不同，暫不量測';
-    if (!this.scale) return `深度量測中（${this.samples.length}／8）`;
+    if (!this.scale) return `深度量測中（${this.samples.length}／8${this.why ? `，${this.why}` : `，已送 ${this.sent}`}）`;
     const d = this.drift;
     return `1 單位 = ${this.scale.toFixed(2)} m${d != null ? `（漂移 ${d >= 0 ? '+' : ''}${(d * 100).toFixed(0)}%）` : ''} · 深度 ${Math.round(this.rtt ?? 0)} ms`;
   }

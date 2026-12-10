@@ -103,7 +103,7 @@ function sceneModule() {
       const { camera } = window.XR8.Threejs.xrScene();
       tel?.frame(true);
       depth?.maybeCapture(processCpuResult?.camerapixelarray, camera, (x, y) => {
-        const h = hitAt(x, y, true);
+        const h = hitAt(x, y); // 量尺度用：平面或特徵點都可以（都有 3D 位置）
         return h ? h.position : null;
       });
       if (model) keepRealSize(camera);
