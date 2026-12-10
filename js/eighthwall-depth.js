@@ -32,8 +32,9 @@ export class EighthWallDepth {
     const now = performance.now();
     if (now - this.lastShot < this.intervalMs) return;
     this.lastShot = now;
+    if (typeof cpa === 'function') cpa = cpa(); // 備用來源：從 three.js 相機材質讀回（見 eighthwall-mode.js）
     if (!cpa || !cpa.pixels) {
-      this.why = '沒有收到相機像素';
+      this.why = `沒有收到相機像素${this.debugKeys ? `（引擎給的欄位：${this.debugKeys}）` : ''}`;
       return;
     }
 
@@ -57,13 +58,15 @@ export class EighthWallDepth {
         if (!p) continue;
         const zUnits = p.clone().sub(camPos).dot(fwd);
         if (!(zUnits > 1e-4)) continue;
-        // 畫面（cover 裁切後的全螢幕）→ 相機影像的正規化座標
+        // 畫面（cover 裁切後的全螢幕）→ 相機影像的正規化座標（displayAligned：影像就是畫面本身，不用換算）
         const ai = cols / rows;
         const as = innerWidth / innerHeight;
         let u = x;
         let v = y;
-        if (ai > as) u = 0.5 + (x - 0.5) * (as / ai);
-        else v = 0.5 + (y - 0.5) * (ai / as);
+        if (!cpa.displayAligned) {
+          if (ai > as) u = 0.5 + (x - 0.5) * (as / ai);
+          else v = 0.5 + (y - 0.5) * (ai / as);
+        }
         pts.push({ u, v, zUnits });
       }
     }
@@ -83,6 +86,22 @@ export class EighthWallDepth {
     const rowBytes = cpa.rowBytes || cols * 4;
     for (let r = 0; r < rows; r++) img.data.set(cpa.pixels.subarray(r * rowBytes, r * rowBytes + cols * 4), r * cols * 4);
     ctx.putImageData(img, 0, 0);
+    if (new URLSearchParams(location.search).has('debug')) {
+      // ?debug：右下角顯示送去 AI 的畫面與取樣點（確認方向、對位）
+      let dbg = document.getElementById('depth-debug');
+      if (!dbg) {
+        dbg = document.createElement('canvas');
+        dbg.id = 'depth-debug';
+        dbg.style.cssText = 'position:fixed;right:6px;bottom:120px;width:30vw;z-index:9;border:2px solid #4fd1c5;pointer-events:none';
+        document.body.appendChild(dbg);
+      }
+      dbg.width = cols;
+      dbg.height = rows;
+      const d = dbg.getContext('2d');
+      d.drawImage(c, 0, 0);
+      d.fillStyle = '#ff3b30';
+      for (const p of pts) d.fillRect(p.u * cols - 4, p.v * rows - 4, 8, 8);
+    }
 
     this.busy = true;
     const t0 = performance.now();
