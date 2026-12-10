@@ -75,8 +75,10 @@ $('start').addEventListener('click', async () => {
     sceneModule(),
   ]);
   const canvas = $('camerafeed');
-  canvas.width = innerWidth * devicePixelRatio;
-  canvas.height = innerHeight * devicePixelRatio;
+  // 畫布用 CSS 像素大小：8th Wall 自己會乘上裝置像素比。之前這裡先乘了 devicePixelRatio，
+  // 結果在 iPad（2 倍）上畫面被放大 2 倍、只看得到左上角四分之一（可視範圍變窄、瞄準圈跑到右下角）
+  canvas.width = innerWidth;
+  canvas.height = innerHeight;
   XR8.run({ canvas });
 });
 
